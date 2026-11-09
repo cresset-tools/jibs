@@ -23,8 +23,8 @@ use bincode::{Decode, Encode};
 
 use jibs_protocol::framing::{bincode_config, write_message_noflush};
 use jibs_protocol::{
-    AnonymizeRule, AnonymizeTarget, ColumnDef, ColumnFlags, CompressionMode, ForeignKeyDef, IndexDef,
-    PreserveMatch, PreserveRule, SetRule, TableOptions, TriggerDef,
+    AnonymizeRule, AnonymizeTarget, ColumnDef, CompressionMode, ForeignKeyDef, IndexDef,
+    PreserveMatch, PreserveRule, SetRule, TableOptions,
 };
 
 /// Magic bytes at the start of every `.jibsdump` file.
@@ -41,11 +41,7 @@ pub(crate) const MAGIC: &[u8; 8] = b"JIBSDUMP";
 /// [`DumpRecord::ManifestV3`], so v4 builds still read v3 dumps.
 /// v5 added `auto_increment` to the table options, so a load restores the
 /// source's AUTO_INCREMENT counters: [`DumpRecord::Table`] moved to the end of
-/// the enum; the v4 table record decodes as [`DumpRecord::TableV4`]. v5 also
-/// added [`DumpRecord::Triggers`].
-/// v6 added each column's source definition (default, ON UPDATE, comment) and
-/// place in the primary key, and the table comment: [`DumpRecord::Table`] moved to the end of the enum again;
-/// the v5 table record decodes as [`DumpRecord::TableV5`].
+/// the enum; the v4 table record decodes as [`DumpRecord::TableV4`].
 ///
 /// Compatibility policy: a jibs build loads dumps of its own version and the one
 /// before it (N and N-1), so producers and consumers of published dumps can
@@ -55,10 +51,10 @@ pub(crate) const MAGIC: &[u8; 8] = b"JIBSDUMP";
 /// `test/dump-fixture.jibs`): on a bump, add the new version's fixture and keep
 /// the previous one loading. v3 is the first version under this policy; nothing
 /// reads v1 or v2.
-pub(crate) const FORMAT_VERSION: u16 = 6;
+pub(crate) const FORMAT_VERSION: u16 = 5;
 
 /// Oldest format version this build still reads (N-1, see above).
-pub(crate) const MIN_FORMAT_VERSION: u16 = 5;
+pub(crate) const MIN_FORMAT_VERSION: u16 = 4;
 
 /// Length of the fixed preamble: 8-byte magic + 2-byte version.
 const PREAMBLE_LEN: usize = 10;
@@ -79,12 +75,12 @@ pub(crate) enum DumpRecord {
     /// read from v3 dumps, and [`DumpReader::next_record`] turns it into a
     /// [`DumpRecord::Manifest`], so callers never see it.
     ManifestV3 { preserves: Vec<PreserveRuleV3> },
-    /// The v4 table record (options without `auto_increment`). Frozen: v4
-    /// dumps are no longer read, but the variant keeps the indices of the
-    /// records after it.
+    /// The v4 table record (options without `auto_increment`). Frozen: only
+    /// read from v4 dumps, and [`DumpReader::next_record`] turns it into a
+    /// [`DumpRecord::Table`], so callers never see it.
     TableV4 {
         name: String,
-        columns: Vec<ColumnDefV5>,
+        columns: Vec<ColumnDef>,
         indexes: Vec<IndexDef>,
         options: TableOptionsV4,
         anon_rules: Option<Vec<DumpAnonymizeRule>>,
@@ -121,22 +117,8 @@ pub(crate) enum DumpRecord {
     /// table is dropped and recreated. Last in the enum (v4) so the variant
     /// indices of the v3 records stay the same.
     Manifest { preserves: Vec<PreserveRule> },
-    /// The v5 table record (columns without their definition, options without
-    /// the comment). Frozen: only read from v5 dumps, and
-    /// [`DumpReader::next_record`] turns it into a [`DumpRecord::Table`], so
-    /// callers never see it.
-    TableV5 {
-        name: String,
-        columns: Vec<ColumnDefV5>,
-        indexes: Vec<IndexDef>,
-        options: TableOptionsV5,
-        anon_rules: Option<Vec<DumpAnonymizeRule>>,
-    },
-    /// Triggers from the source schema (none on ignored tables), recreated after
-    /// all data is loaded. Written once (even empty), just before `End`.
-    Triggers { triggers: Vec<TriggerDef> },
     /// A table's schema. Emitted once per table, before any of its chunks.
-    /// Last in the enum (v6) so the variant indices of the v5 records stay the
+    /// Last in the enum (v5) so the variant indices of the v4 records stay the
     /// same.
     Table {
         name: String,
@@ -144,58 +126,13 @@ pub(crate) enum DumpRecord {
         /// Secondary indexes (unique + non-unique); PRIMARY lives in `columns`.
         indexes: Vec<IndexDef>,
         /// Table-level options (engine, default charset/collation, row
-        /// format, AUTO_INCREMENT counter, comment).
+        /// format, AUTO_INCREMENT counter).
         options: TableOptions,
         /// Anonymization rules that shaped the DDL (e.g. columns forced
         /// nullable). The data is already anonymized server-side; these are
         /// carried only so `load` recreates the exact same table definition.
         anon_rules: Option<Vec<DumpAnonymizeRule>>,
     },
-}
-
-/// A column as v4 and v5 dumps encode it (frozen layout): no `definition`.
-#[derive(Debug, Clone, Encode, Decode)]
-pub(crate) struct ColumnDefV5 {
-    pub(crate) name: String,
-    pub(crate) type_name: String,
-    pub(crate) full_type: String,
-    pub(crate) max_length: Option<u64>,
-    pub(crate) nullable: bool,
-    pub(crate) is_primary_key: bool,
-    pub(crate) charset: Option<String>,
-    pub(crate) collation: Option<String>,
-    pub(crate) flags: ColumnFlags,
-}
-
-impl From<ColumnDefV5> for ColumnDef {
-    fn from(col: ColumnDefV5) -> Self {
-        Self {
-            name: col.name,
-            type_name: col.type_name,
-            full_type: col.full_type,
-            max_length: col.max_length,
-            nullable: col.nullable,
-            is_primary_key: col.is_primary_key,
-            charset: col.charset,
-            collation: col.collation,
-            flags: col.flags,
-            // v5 didn't carry definitions: the column is rebuilt from the
-            // fields above, without default or comment, as it was under v5.
-            definition: None,
-            // Nor the key order: a composite key follows the column order.
-            primary_key_position: None,
-        }
-    }
-}
-
-/// Table options as v5 dumps encode them (frozen layout): no `comment`.
-#[derive(Debug, Clone, Encode, Decode)]
-pub(crate) struct TableOptionsV5 {
-    pub(crate) engine: Option<String>,
-    pub(crate) charset: Option<String>,
-    pub(crate) collation: Option<String>,
-    pub(crate) row_format: Option<String>,
-    pub(crate) auto_increment: Option<u64>,
 }
 
 /// Table options as v4 dumps encode them (frozen layout): no `auto_increment`.
@@ -357,16 +294,6 @@ impl<W: Write> DumpWriter<W> {
         Ok(())
     }
 
-    /// Write the source schema's triggers, recreated on load after all data is
-    /// in place.
-    pub(crate) fn write_triggers(&mut self, triggers: &[TriggerDef]) -> Result<()> {
-        let rec = DumpRecord::Triggers {
-            triggers: triggers.to_vec(),
-        };
-        write_message_noflush(&mut self.inner, &rec)?;
-        Ok(())
-    }
-
     /// Emit the terminator and flush the underlying writer.
     pub(crate) fn finish(mut self) -> Result<()> {
         write_message_noflush(&mut self.inner, &DumpRecord::End)?;
@@ -451,10 +378,7 @@ impl<R: Read> DumpReader<R> {
                     })
                     .collect(),
             },
-            DumpRecord::TableV4 { .. } => {
-                bail!("v4 table record in a v{MIN_FORMAT_VERSION}+ dump")
-            }
-            DumpRecord::TableV5 {
+            DumpRecord::TableV4 {
                 name,
                 columns,
                 indexes,
@@ -462,16 +386,16 @@ impl<R: Read> DumpReader<R> {
                 anon_rules,
             } => DumpRecord::Table {
                 name,
-                columns: columns.into_iter().map(ColumnDef::from).collect(),
+                columns,
                 indexes,
                 options: TableOptions {
                     engine: options.engine,
                     charset: options.charset,
                     collation: options.collation,
                     row_format: options.row_format,
-                    auto_increment: options.auto_increment,
-                    // v5 didn't carry table comments.
-                    comment: None,
+                    // v4 didn't carry counters: the loaded table's counter
+                    // ends up at max(id)+1, as it did under v4.
+                    auto_increment: None,
                 },
                 anon_rules,
             },
@@ -547,8 +471,6 @@ mod tests {
             charset: None,
             collation: None,
             flags: Default::default(),
-            definition: None,
-            primary_key_position: None,
         }
     }
 
@@ -731,38 +653,6 @@ mod tests {
         assert!(matches!(r.next_record().unwrap().unwrap(), DumpRecord::End));
     }
 
-    #[test]
-    fn roundtrip_triggers() {
-        let triggers = vec![jibs_protocol::TriggerDef {
-            name: "trg_products_after_insert".to_string(),
-            table: "products".to_string(),
-            timing: "AFTER".to_string(),
-            event: "INSERT".to_string(),
-            statement: "INSERT INTO products_cl (entity_id) VALUES (NEW.id)".to_string(),
-            sql_mode: "ANSI_QUOTES".to_string(),
-        }];
-
-        let mut buf = Vec::new();
-        {
-            let mut w = DumpWriter::new(&mut buf).unwrap();
-            w.write_foreign_keys(&[]).unwrap();
-            w.write_triggers(&triggers).unwrap();
-            w.finish().unwrap();
-        }
-
-        let mut r = open(buf).unwrap();
-        assert!(matches!(r.next_record().unwrap().unwrap(), DumpRecord::ForeignKeys { .. }));
-        match r.next_record().unwrap().unwrap() {
-            DumpRecord::Triggers { triggers } => {
-                assert_eq!(triggers.len(), 1);
-                assert_eq!(triggers[0].name, "trg_products_after_insert");
-                assert_eq!(triggers[0].sql_mode, "ANSI_QUOTES");
-            }
-            other => panic!("expected Triggers, got {other:?}"),
-        }
-        assert!(matches!(r.next_record().unwrap().unwrap(), DumpRecord::End));
-    }
-
     /// A stream truncated mid-record must be an error, not a clean end.
     #[test]
     fn truncation_is_an_error_not_clean_eof() {
@@ -830,7 +720,6 @@ mod tests {
         (3, include_bytes!("../tests/fixtures/dump-v3.jibsdump")),
         (4, include_bytes!("../tests/fixtures/dump-v4.jibsdump")),
         (5, include_bytes!("../tests/fixtures/dump-v5.jibsdump")),
-        (6, include_bytes!("../tests/fixtures/dump-v6.jibsdump")),
     ];
 
     #[test]
@@ -854,8 +743,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("v{version} fixture rejected: {e:#}"));
             let (mut manifest, mut tables, mut chunks, mut table_ends) = (0, 0, 0, 0);
             let (mut post_process, mut foreign_keys, mut end) = (0, 0, 0);
-            let (mut counters, mut triggers) = (0, 0);
-            let (mut definitions, mut comments) = (0, 0);
+            let mut counters = 0;
             while let Some(rec) = r
                 .next_record()
                 .unwrap_or_else(|e| panic!("v{version} fixture failed to decode: {e:#}"))
@@ -875,14 +763,13 @@ mod tests {
                     DumpRecord::ManifestV3 { .. } => {
                         panic!("v{version}: ManifestV3 must be normalized by next_record")
                     }
-                    DumpRecord::TableV4 { .. } | DumpRecord::TableV5 { .. } => {
-                        panic!("v{version}: old table records must be normalized by next_record")
+                    DumpRecord::TableV4 { .. } => {
+                        panic!("v{version}: TableV4 must be normalized by next_record")
                     }
                     DumpRecord::Table {
                         name,
                         anon_rules,
                         options,
-                        columns,
                         ..
                     } => {
                         if name == "users" {
@@ -890,12 +777,6 @@ mod tests {
                         }
                         if options.auto_increment.is_some() {
                             counters += 1;
-                        }
-                        if columns.iter().any(|c| c.definition.is_some()) {
-                            definitions += 1;
-                        }
-                        if options.comment.is_some() {
-                            comments += 1;
                         }
                         tables += 1;
                     }
@@ -909,15 +790,9 @@ mod tests {
                         assert!(!fks.is_empty());
                         foreign_keys += 1;
                     }
-                    DumpRecord::Triggers { triggers: t } => {
-                        assert!(!t.is_empty());
-                        triggers += 1;
-                    }
                     DumpRecord::End => end += 1,
                 }
             }
-            // v4 had no Triggers record; v5 writes it unconditionally.
-            assert_eq!(triggers, usize::from(*version >= 5), "v{version}");
             assert_eq!((manifest, post_process, foreign_keys, end), (1, 1, 1, 1), "v{version}");
             // v5's fixture also has the counter-gap seed's tables.
             assert_eq!(tables, table_ends, "v{version}");
@@ -926,13 +801,6 @@ mod tests {
                 assert!(counters > 0, "v{version} fixture carries no AUTO_INCREMENT counters");
             } else {
                 assert_eq!(counters, 0, "v{version} decoded with counters it never had");
-            }
-            if *version >= 6 {
-                // Every table but the seed's view, which has no column list to read.
-                assert_eq!(definitions, tables - 1, "v{version}: tables without column definitions");
-                assert!(comments > 0, "v{version} fixture carries no table comments");
-            } else {
-                assert_eq!((definitions, comments), (0, 0), "v{version} decoded with v6 fields");
             }
             assert!(chunks > 0, "v{version} fixture has no data chunks");
         }
