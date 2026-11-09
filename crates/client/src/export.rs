@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use jibs_protocol::{
-    ClientMessage, ExecutionPlan, ForeignKeyDef, MessageWriter, ServerMessage, TriggerDef, ViewDef,
+    ClientMessage, ExecutionPlan, ForeignKeyDef, MessageWriter, ServerMessage, TriggerDef,
 };
 
 use crate::dump::DumpWriter;
@@ -149,7 +149,7 @@ async fn stream_to_dump(
 
     // The loop only breaks on the terminal `Done`, yielding the source-schema
     // FKs it carries; every other message either continues or returns an error.
-    let (foreign_keys, triggers, views): (Vec<ForeignKeyDef>, Vec<TriggerDef>, Vec<ViewDef>) = loop {
+    let (foreign_keys, triggers): (Vec<ForeignKeyDef>, Vec<TriggerDef>) = loop {
         match recv_message(server, config.max_message_size).await? {
             ServerMessage::Schema {
                 table_id,
@@ -180,10 +180,9 @@ async fn stream_to_dump(
             ServerMessage::Done {
                 foreign_keys,
                 triggers,
-                views,
                 ..
             } => {
-                break (foreign_keys, triggers, views);
+                break (foreign_keys, triggers);
             }
             ServerMessage::Error {
                 message,
@@ -218,9 +217,6 @@ async fn stream_to_dump(
 
     // And its triggers, which `load` recreates once all data is in.
     dump.write_triggers(&triggers)?;
-
-    // And its views, which `load` creates once the tables are loaded.
-    dump.write_views(&views)?;
 
     Ok((tables_written, rows_written))
 }

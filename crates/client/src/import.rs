@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use mysql::prelude::*;
-use mysql::Conn;
+use mysql::{Conn, Opts};
 use tracing::{debug, info};
 
 use jibs_protocol::{
@@ -63,9 +63,6 @@ pub struct ImportConfig {
     pub max_message_size: usize,
     /// Whether to collect and display timing metrics
     pub collect_metrics: bool,
-    /// Load into the tables that already exist instead of dropping and
-    /// recreating them (what `get` does, for a whole import)
-    pub keep_tables: bool,
     /// Whether to show a report of slowest tables after import
     pub show_report: bool,
     /// Debug: simulate crash after N tables (for testing resume)
@@ -82,10 +79,8 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
         // Load additional variables from file if specified
         let mut vars = config.vars.clone();
         if let Some(var_file) = &config.var_file {
-            let content = std::fs::read_to_string(var_file)
-                .with_context(|| format!("cannot read var file {}", var_file.display()))?;
-            let file_vars: HashMap<String, serde_json::Value> = serde_json::from_str(&content)
-                .with_context(|| format!("invalid var file {}", var_file.display()))?;
+            let content = std::fs::read_to_string(var_file)?;
+            let file_vars: HashMap<String, serde_json::Value> = serde_json::from_str(&content)?;
             for (k, v) in file_vars {
                 vars.entry(k).or_insert_with(|| match v {
                     serde_json::Value::String(s) => s,
@@ -108,8 +103,7 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
             (plan, Vec::new())
         } else {
             // Parse as .jibs DSL
-            let source = std::fs::read_to_string(config_path)
-                .with_context(|| format!("cannot read jibs file {}", config_path.display()))?;
+            let source = std::fs::read_to_string(config_path)?;
             let program = jibs_parser::parse(&source).map_err(|errors| {
                 anyhow::anyhow!(
                     "{} parse error{} in {}:\n{}",
@@ -187,8 +181,8 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
         "Connecting to local MySQL: {}",
         redact_mysql_url(&config.local_mysql)
     );
-    let local_opts = jibs_mysql_opts::opts(&config.local_mysql)
-        .map_err(|e| anyhow::anyhow!("local MySQL: {}", e))?;
+    let local_opts = Opts::from_url(&config.local_mysql)
+        .map_err(|e| anyhow::anyhow!("Invalid local MySQL URL: {}", e))?;
     let mut local_conn = Conn::new(local_opts)?;
 
     // Check for existing state from a previous interrupted import
@@ -247,10 +241,9 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
     // Allow inserting 0 into auto-increment columns (e.g. store_website.website_id = 0)
     local_conn.query_drop("SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO'")?;
 
-    // `get` (aggregates_only) and `--keep-tables` merge into the existing
-    // tables: they are kept, and rows load with REPLACE (see create_table /
-    // build_load_data_sql).
-    let upsert = plan.aggregates_only || config.keep_tables;
+    // `get` (aggregates_only) merges into the existing tables: they are kept,
+    // and rows load with REPLACE (see create_table / build_load_data_sql).
+    let upsert = plan.aggregates_only;
 
     // Capture all FK constraints in the local database, then drop them to
     // prevent MySQL ERROR 1822 during parallel table recreation. They are
@@ -304,7 +297,6 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
         fail_after_tables: None,
         parallel: config.parallel as u32,
         collect_metrics: config.collect_metrics,
-        keep_tables: config.keep_tables,
     };
     let outcome = run_protocol(server, &mut local_conn, loader_pool, plan, protocol_config, encoder).await;
 

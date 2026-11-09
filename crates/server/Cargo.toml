@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 jibs_protocol = { path = "../protocol" }
-jibs_mysql_opts = { path = "../mysql-opts" }
 # Use minimal mysql features to reduce binary size
 mysql = { version = "25", default-features = false, features = ["minimal-rust", "binlog"] }
 zstd.workspace = true

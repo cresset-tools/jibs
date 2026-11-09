@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 use jibs_protocol::{
     ClientMessage, ColumnDef, CompressionMode, ExecutionPlan, ForeignKeyDef, MessageWriter,
-    PreserveRule, ServerMessage, ServerMetrics, TriggerDef, ViewDef,
+    PreserveRule, ServerMessage, ServerMetrics, TriggerDef,
 };
 
 use crate::checkpoint::{
@@ -28,7 +28,6 @@ use crate::preserve::TableKeys;
 use crate::progress::ImportProgress;
 use crate::sql::{create_table, execute_set_block};
 use crate::ssh::{ProtocolRead, ProtocolWrite, RemoteProcess};
-use crate::views::apply_views;
 
 // ============================================================================
 // Import Configuration and Main Entry Point
@@ -42,8 +41,6 @@ pub(crate) struct ProtocolConfig {
     pub(crate) fail_after_tables: Option<usize>,
     pub(crate) parallel: u32,
     pub(crate) collect_metrics: bool,
-    /// `--keep-tables`: load into existing tables instead of recreating them.
-    pub(crate) keep_tables: bool,
 }
 
 struct LoadAccum {
@@ -227,9 +224,6 @@ pub(crate) struct ImportStats {
     /// Source-schema triggers reported on `Done`, recreated after the import.
     /// Empty on interruption.
     pub(crate) source_triggers: Vec<TriggerDef>,
-    /// Source-schema views reported on `Done`, created once the tables are
-    /// loaded. Empty on interruption.
-    pub(crate) source_views: Vec<ViewDef>,
 }
 
 /// Apply get function invocations for the `get` command
@@ -260,7 +254,6 @@ pub(crate) async fn run_protocol(
         table_durations: Vec::new(),
         source_foreign_keys: Vec::new(),
         source_triggers: Vec::new(),
-        source_views: Vec::new(),
     };
 
     let mut client_metrics = ClientMetrics::new();
@@ -294,9 +287,8 @@ async fn run_protocol_inner(
     client_metrics: &mut ClientMetrics,
     mut encoder: MessageWriter<()>,
 ) -> Result<()> {
-    // `get` (aggregates_only) and `--keep-tables` merge into existing tables
-    // instead of replacing them
-    let upsert = plan.aggregates_only || config.keep_tables;
+    // `get` (aggregates_only) merges into existing tables instead of replacing them
+    let upsert = plan.aggregates_only;
 
     // Set up checkpointing
     Checkpoint::create(local_conn)?;
@@ -489,10 +481,6 @@ async fn run_protocol_inner(
                 // Get anonymization rules for this table
                 let anon_rules = plan.anonymization.get(table).cloned();
 
-                if config.keep_tables {
-                    crate::sql::ensure_table_matches(local_conn, table, &columns)?;
-                }
-
                 // Dispatch CREATE TABLE to loader pool (parallel) or run synchronously
                 if let Some(pool) = loader_pool {
                     let ddl_rx = pool.submit_ddl(
@@ -672,12 +660,11 @@ async fn run_protocol_inner(
                 }
             }
 
-            ServerMessage::Done { table_dispositions, metrics: server_metrics, foreign_keys, triggers, views } => {
+            ServerMessage::Done { table_dispositions, metrics: server_metrics, foreign_keys, triggers } => {
                 // Source-schema FKs and triggers to reconstruct once loading
                 // finishes (applied by the caller, after the pool has drained).
                 stats.source_foreign_keys = foreign_keys;
                 stats.source_triggers = triggers;
-                stats.source_views = views;
 
                 // Drain any remaining pending DDLs
                 for (tbl, ddl_rx) in pending_ddls.drain() {
@@ -779,11 +766,6 @@ async fn run_protocol_inner(
         }
     }
 
-    // Every table is loaded: create the source's views, before
-    // post-processing so `after` statements can use them. Without upsert they
-    // replace what has their names; with it, existing ones are kept.
-    apply_views(local_conn, &stats.source_views, !upsert)?;
-
     // Restore preserved rows from backup tables
     // On resume, we need to restore from any existing backup tables too
     let backup_tables = find_backup_tables(local_conn)?;
@@ -845,11 +827,6 @@ pub(crate) async fn perform_handshake(server: &mut RemoteProcess) -> Result<()> 
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to read server greeting: {}", e))?;
             if n == 0 {
-                // A server that failed to start (a missing library, say)
-                // says why on stderr.
-                if let Some(error) = server.stopped_with_error().await {
-                    return Err(anyhow::Error::from(error));
-                }
                 anyhow::bail!(
                     "Server closed the connection before sending a protocol greeting. \
                      The remote jibs-server is older than this client — \
@@ -922,10 +899,7 @@ pub(crate) async fn recv_message<R: ProtocolRead>(
     server
         .read_exact(&mut len_bytes)
         .await
-        .map_err(|e| match e {
-            crate::error::ClientError::ServerStopped(_) => anyhow::Error::from(e),
-            e => anyhow::anyhow!("Failed to read message length: {}", e),
-        })?;
+        .map_err(|e| anyhow::anyhow!("Failed to read message length: {}", e))?;
     let raw_len = u32::from_le_bytes(len_bytes);
     let is_raw_chunk = raw_len & jibs_protocol::RAW_CHUNK_FLAG != 0;
     let len = (raw_len & !jibs_protocol::RAW_CHUNK_FLAG) as usize;
@@ -936,10 +910,7 @@ pub(crate) async fn recv_message<R: ProtocolRead>(
     server
         .read_exact(&mut buffer)
         .await
-        .map_err(|e| match e {
-            crate::error::ClientError::ServerStopped(_) => anyhow::Error::from(e),
-            e => anyhow::anyhow!("Failed to read message body: {}", e),
-        })?;
+        .map_err(|e| anyhow::anyhow!("Failed to read message body: {}", e))?;
 
     if is_raw_chunk {
         let chunk = jibs_protocol::decode_data_chunk(buffer)
