@@ -17,7 +17,6 @@ test-utils = []  # Enables --fail-after-tables for testing resume
 [dependencies]
 jibs_parser = { path = "../parser" }
 jibs_protocol = { path = "../protocol", features = ["serde"] }
-jibs_mysql_opts = { path = "../mysql-opts" }
 mysql.workspace = true
 tokio.workspace = true
 clap.workspace = true

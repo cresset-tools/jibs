@@ -21,8 +21,6 @@ mod preserve;
 mod protocol;
 mod report;
 mod sql;
-mod triggers;
-mod views;
 mod json_config;
 mod metrics;
 mod progress;
@@ -32,7 +30,7 @@ mod ssh;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
@@ -175,15 +173,6 @@ struct ImportArgs {
     #[arg(long, conflicts_with_all = ["resume", "clean", "dry_run"])]
     dump_to: Option<PathBuf>,
 
-    /// Load into the tables that already exist instead of dropping and
-    /// recreating them: rows are merged in (REPLACE), existing foreign keys
-    /// and triggers stay, and only tables that are missing are created. For a
-    /// target prepared in advance (a schema-only template, a clone of one):
-    /// creating tables is most of what an import of a small subset costs. A
-    /// table whose columns differ from the source is refused.
-    #[arg(long, conflicts_with_all = ["dry_run", "dump_to"])]
-    keep_tables: bool,
-
     /// [TEST] Simulate crash after N tables imported (for testing resume)
     /// Only available with --features test-utils
     #[cfg(feature = "test-utils")]
@@ -256,11 +245,6 @@ struct LoadArgs {
     /// interrupted import before loading
     #[arg(long)]
     clean: bool,
-
-    /// Load into the tables that already exist instead of dropping and
-    /// recreating them (see `jibs import --keep-tables`)
-    #[arg(long)]
-    keep_tables: bool,
 }
 
 #[derive(Args)]
@@ -303,10 +287,6 @@ fn get_host_key_verification(args: &ConnectionArgs) -> ssh::HostKeyVerification 
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::var_os(ssh::ASKPASS_ENV).is_some() {
-        ssh::askpass();
-    }
-
     // Initialize logging (routes through MultiProgress when progress bars are active)
     tracing_subscriber::fmt()
         .with_writer(progress::ProgressWriter)
@@ -360,7 +340,6 @@ async fn run_import(args: ImportArgs) -> Result<()> {
         host_key_verification,
         max_message_size: args.connection.max_message_size,
         collect_metrics: args.connection.metrics,
-        keep_tables: args.keep_tables,
         show_report: args.connection.report,
         #[cfg(feature = "test-utils")]
         fail_after_tables: args.fail_after_tables,
@@ -404,7 +383,6 @@ async fn run_get(args: GetArgs) -> Result<()> {
         host_key_verification,
         max_message_size: args.connection.max_message_size,
         collect_metrics: args.connection.metrics,
-        keep_tables: false,
         show_report: args.connection.report,
         #[cfg(feature = "test-utils")]
         fail_after_tables: None,
@@ -422,7 +400,6 @@ fn run_load(args: LoadArgs) -> Result<()> {
         client_parallel: args.client_parallel,
         max_message_size: args.max_message_size,
         clean: args.clean,
-        keep_tables: args.keep_tables,
     })
 }
 
@@ -483,11 +460,9 @@ fn collect_vars(
 ) -> Result<std::collections::HashMap<String, String>> {
     let mut merged: std::collections::HashMap<String, String> = vars.into_iter().collect();
     if let Some(var_file) = var_file {
-        let content = std::fs::read_to_string(var_file)
-            .with_context(|| format!("cannot read var file {}", var_file.display()))?;
+        let content = std::fs::read_to_string(var_file)?;
         let file_vars: std::collections::HashMap<String, serde_json::Value> =
-            serde_json::from_str(&content)
-                .with_context(|| format!("invalid var file {}", var_file.display()))?;
+            serde_json::from_str(&content)?;
         for (k, v) in file_vars {
             merged.entry(k).or_insert_with(|| match v {
                 serde_json::Value::String(s) => s,
@@ -524,8 +499,7 @@ fn run_check(args: CheckArgs) -> Result<()> {
 
     // Validate .jibs DSL: parse, then fully resolve. Declared variables
     // without a value get placeholders and are reported below.
-    let source = std::fs::read_to_string(&args.config)
-        .with_context(|| format!("cannot read jibs file {}", args.config.display()))?;
+    let source = std::fs::read_to_string(&args.config)?;
 
     let program = match jibs_parser::parse(&source) {
         Ok(program) => program,
@@ -627,8 +601,7 @@ fn run_plan(args: PlanArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&plan)?);
     } else {
         // Parse as .jibs DSL
-        let source = std::fs::read_to_string(&args.config)
-            .with_context(|| format!("cannot read jibs file {}", args.config.display()))?;
+        let source = std::fs::read_to_string(&args.config)?;
 
         let program = jibs_parser::parse(&source).map_err(|errors| {
             eprint!("{}", render_parse_errors(&args.config, &source, &errors));
