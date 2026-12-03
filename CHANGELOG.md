@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.12.0](https://github.com/cresset-tools/jibs/compare/jibs-v0.11.1...jibs-v0.12.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **jibs:** the .jibsdump format is now v6. Dumps written by this version cannot be loaded by older jibs; upgrade the loading side first. This version still loads v5 dumps, but no longer v4.
+
+### Bug Fixes
+
+* **jibs:** keep column defaults, comments and key order in copied tables ([#62](https://github.com/cresset-tools/jibs/issues/62)) ([a8f44ad](https://github.com/cresset-tools/jibs/commit/a8f44ad532456f71ed53716cf2245b58f71237fa))
+
 ## [0.11.1](https://github.com/cresset-tools/jibs/compare/jibs-v0.11.0...jibs-v0.11.1) (2026-11-22)
 
 
