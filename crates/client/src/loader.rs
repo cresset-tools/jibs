@@ -518,8 +518,6 @@ mod tests {
             charset: None,
             collation: None,
             flags: Default::default(),
-            definition: None,
-            primary_key_position: None,
         }
     }
     #[test]
