@@ -331,6 +331,16 @@ pub struct ColumnDef {
     pub collation: Option<String>,
     /// Column flags (unsigned, zerofill, etc.)
     pub flags: ColumnFlags,
+    /// The column's definition as the source renders it in `SHOW CREATE
+    /// TABLE` (`` `name` type ... DEFAULT ... ON UPDATE ... COMMENT '...' ``).
+    /// The other fields can't express defaults, `ON UPDATE` or comments, and a
+    /// copy without them rejects inserts that leave a NOT NULL column out.
+    /// `None` for a generated column, which is recreated as a plain column so
+    /// its values can be loaded, and when the source's DDL couldn't be read.
+    pub definition: Option<String>,
+    /// The column's place in the primary key (0 for the first), which for a
+    /// composite key need not be its place in the table.
+    pub primary_key_position: Option<u32>,
 }
 
 impl ColumnDef {
@@ -471,4 +481,6 @@ pub struct TableOptions {
     /// import is usually far below the source's — so new local rows reuse ids
     /// (and sequence-driven numbers) that already exist upstream.
     pub auto_increment: Option<u64>,
+    /// The table's comment, unquoted; `None` when it has none.
+    pub comment: Option<String>,
 }

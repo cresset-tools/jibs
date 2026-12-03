@@ -36,6 +36,30 @@ pub(crate) fn create_table(
     let mut column_defs = Vec::new();
 
     for col in columns {
+        // Check if this column is being anonymized to NULL
+        let is_anonymized_to_null = anon_rules
+            .map(|rules| {
+                rules
+                    .iter()
+                    .any(|r| r.column == col.name && matches!(r.target, AnonymizeTarget::Null))
+            })
+            .unwrap_or(false);
+
+        // The source's own definition keeps the column's default, ON UPDATE
+        // and comment, which the fields below can't express.
+        if let Some(definition) = &col.definition {
+            let mut def = if is_anonymized_to_null {
+                without_not_null(definition)
+            } else {
+                definition.clone()
+            };
+            if takes_only_expression_defaults(&col.type_name) {
+                def = literal_default_as_expression(&def);
+            }
+            column_defs.push(def);
+            continue;
+        }
+
         // Use full_type which includes the complete type definition
         // (e.g., "enum('a','b')", "varchar(255)", "int unsigned")
         let mut def = format!("`{}` {}", col.name, col.full_type);
@@ -50,15 +74,6 @@ pub(crate) fn create_table(
             }
         }
 
-        // Check if this column is being anonymized to NULL
-        let is_anonymized_to_null = anon_rules
-            .map(|rules| {
-                rules
-                    .iter()
-                    .any(|r| r.column == col.name && matches!(r.target, AnonymizeTarget::Null))
-            })
-            .unwrap_or(false);
-
         // Make column nullable if not already or if being anonymized to NULL
         if !col.nullable && !is_anonymized_to_null {
             def.push_str(" NOT NULL");
@@ -71,12 +86,11 @@ pub(crate) fn create_table(
         column_defs.push(def);
     }
 
-    // Add primary key
-    let pk_cols: Vec<&str> = columns
-        .iter()
-        .filter(|c| c.is_primary_key)
-        .map(|c| c.name.as_str())
-        .collect();
+    // Add primary key, in the key's own order (v5 dumps don't carry it, and
+    // fall back to the column order).
+    let mut pk: Vec<&ColumnDef> = columns.iter().filter(|c| c.is_primary_key).collect();
+    pk.sort_by_key(|c| c.primary_key_position.unwrap_or(u32::MAX));
+    let pk_cols: Vec<&str> = pk.iter().map(|c| c.name.as_str()).collect();
 
     if !pk_cols.is_empty() {
         column_defs.push(format!(
@@ -129,7 +143,125 @@ fn table_options_ddl(options: &TableOptions) -> String {
     if let Some(auto_increment) = options.auto_increment {
         ddl.push_str(&format!(" AUTO_INCREMENT={}", auto_increment));
     }
+    if let Some(comment) = &options.comment {
+        ddl.push_str(&format!(" COMMENT='{}'", sql_string_body(comment)));
+    }
     ddl
+}
+
+/// `s` escaped for the inside of a single-quoted SQL string.
+fn sql_string_body(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "''")
+}
+
+/// Where `token` first occurs in a column definition outside the quoted name,
+/// strings and comment, as a whole word.
+fn find_unquoted(definition: &str, token: &str) -> Option<usize> {
+    let bytes = definition.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == b'\\' && q == b'\'' {
+                    i += 1; // skip the escaped character
+                } else if c == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 1; // a doubled quote stays inside
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => {
+                if c == b'`' || c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                } else if definition[i..].starts_with(token)
+                    && !definition[i + token.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A column definition from `SHOW CREATE TABLE` without its `NOT NULL`, for a
+/// column anonymized to NULL. Only a `NOT NULL` outside the quoted name,
+/// strings and comment counts; there is at most one.
+fn without_not_null(definition: &str) -> String {
+    match find_unquoted(definition, " NOT NULL") {
+        Some(i) => format!("{}{}", &definition[..i], &definition[i + " NOT NULL".len()..]),
+        None => definition.to_string(),
+    }
+}
+
+/// Column types MySQL gives a default only as an expression, `DEFAULT ('')`.
+fn takes_only_expression_defaults(type_name: &str) -> bool {
+    type_name.ends_with("TEXT")
+        || type_name.ends_with("BLOB")
+        || matches!(
+            type_name,
+            "JSON"
+                | "GEOMETRY"
+                | "POINT"
+                | "LINESTRING"
+                | "POLYGON"
+                | "MULTIPOINT"
+                | "MULTILINESTRING"
+                | "MULTIPOLYGON"
+                | "GEOMETRYCOLLECTION"
+        )
+}
+
+/// A literal default in expression form: `DEFAULT ''` becomes `DEFAULT ('')`.
+///
+/// MariaDB allows and renders a literal default on a TEXT or BLOB column;
+/// MySQL rejects it ("can't have a default value") and only takes an
+/// expression, which MariaDB accepts too. `DEFAULT NULL` and a default that is
+/// already an expression are left alone.
+fn literal_default_as_expression(definition: &str) -> String {
+    let Some(at) = find_unquoted(definition, " DEFAULT") else {
+        return definition.to_string();
+    };
+    let start = at + " DEFAULT ".len();
+    let rest = &definition[start.min(definition.len())..];
+    // An optional charset introducer (`_utf8mb4'...'`), then a quoted literal.
+    let quote_at = if rest.starts_with('\'') {
+        0
+    } else if rest.starts_with('_') {
+        match rest.find('\'') {
+            Some(q) if rest[1..q].chars().all(|c| c.is_ascii_alphanumeric()) => q,
+            _ => return definition.to_string(),
+        }
+    } else {
+        return definition.to_string();
+    };
+    // The literal ends at the first unescaped, undoubled closing quote.
+    let bytes = rest.as_bytes();
+    let mut i = quote_at + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 1,
+            b'\'' => {
+                let end = start + i + 1;
+                return format!(
+                    "{}({}){}",
+                    &definition[..start],
+                    &definition[start..end],
+                    &definition[end..]
+                );
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    definition.to_string()
 }
 
 /// Render one secondary index as a `CREATE TABLE` clause.
@@ -351,7 +483,10 @@ fn value_to_sql(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{column_difference, index_ddl, table_options_ddl};
+    use super::{
+        column_difference, index_ddl, literal_default_as_expression, table_options_ddl,
+        takes_only_expression_defaults, without_not_null,
+    };
     use jibs_protocol::{ColumnDef, IndexColumn, IndexDef, IndexKind, TableOptions};
 
     fn source_col(name: &str, full_type: &str) -> ColumnDef {
@@ -365,6 +500,8 @@ mod tests {
             charset: None,
             collation: None,
             flags: Default::default(),
+            definition: None,
+            primary_key_position: None,
         }
     }
 
@@ -405,6 +542,7 @@ mod tests {
             collation: Some("utf8mb4_general_ci".to_string()),
             row_format: None,
             auto_increment: Some(1042),
+            comment: None,
         };
         assert_eq!(
             table_options_ddl(&options),
@@ -415,6 +553,61 @@ mod tests {
     #[test]
     fn table_options_omit_missing_auto_increment() {
         assert_eq!(table_options_ddl(&TableOptions::default()), "");
+    }
+
+    #[test]
+    fn table_options_quote_the_comment() {
+        let options = TableOptions {
+            comment: Some(r"Stores' \ list".to_string()),
+            ..TableOptions::default()
+        };
+        assert_eq!(table_options_ddl(&options), r" COMMENT='Stores'' \\ list'");
+    }
+
+    #[test]
+    fn literal_text_defaults_become_expressions() {
+        // As MariaDB renders them.
+        assert_eq!(
+            literal_default_as_expression("`body` text NOT NULL DEFAULT '' COMMENT 'Body'"),
+            "`body` text NOT NULL DEFAULT ('') COMMENT 'Body'"
+        );
+        assert_eq!(
+            literal_default_as_expression("`v` mediumtext DEFAULT 'it''s \\' here'"),
+            "`v` mediumtext DEFAULT ('it''s \\' here')"
+        );
+        assert_eq!(
+            literal_default_as_expression("`v` text DEFAULT _utf8mb4'x'"),
+            "`v` text DEFAULT (_utf8mb4'x')"
+        );
+        // Already an expression (MySQL), NULL, or none: unchanged.
+        for definition in [
+            "`v` text NOT NULL DEFAULT (_utf8mb4'')",
+            "`v` text DEFAULT NULL",
+            "`v` text NOT NULL COMMENT 'DEFAULT ''x'''",
+        ] {
+            assert_eq!(literal_default_as_expression(definition), definition);
+        }
+        assert!(takes_only_expression_defaults("LONGTEXT"));
+        assert!(takes_only_expression_defaults("JSON"));
+        assert!(!takes_only_expression_defaults("VARCHAR"));
+    }
+
+    #[test]
+    fn not_null_comes_off_an_anonymized_column() {
+        assert_eq!(
+            without_not_null("`email` varchar(255) NOT NULL DEFAULT '' COMMENT 'Email'"),
+            "`email` varchar(255) DEFAULT '' COMMENT 'Email'"
+        );
+        // Not inside the name, a default or the comment.
+        assert_eq!(
+            without_not_null("`x NOT NULL` varchar(9) DEFAULT ' NOT NULL' COMMENT 'it''s NOT NULL'"),
+            "`x NOT NULL` varchar(9) DEFAULT ' NOT NULL' COMMENT 'it''s NOT NULL'"
+        );
+        assert_eq!(
+            without_not_null(r"`a` text NOT NULL COMMENT 'say \' NOT NULL'"),
+            r"`a` text COMMENT 'say \' NOT NULL'"
+        );
+        assert_eq!(without_not_null("`a` int DEFAULT NULL"), "`a` int DEFAULT NULL");
     }
 
     fn part(name: &str) -> IndexColumn {
