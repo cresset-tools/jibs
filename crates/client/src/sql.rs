@@ -48,11 +48,15 @@ pub(crate) fn create_table(
         // The source's own definition keeps the column's default, ON UPDATE
         // and comment, which the fields below can't express.
         if let Some(definition) = &col.definition {
-            column_defs.push(if is_anonymized_to_null {
+            let mut def = if is_anonymized_to_null {
                 without_not_null(definition)
             } else {
                 definition.clone()
-            });
+            };
+            if takes_only_expression_defaults(&col.type_name) {
+                def = literal_default_as_expression(&def);
+            }
+            column_defs.push(def);
             continue;
         }
 
@@ -150,10 +154,9 @@ fn sql_string_body(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "''")
 }
 
-/// A column definition from `SHOW CREATE TABLE` without its `NOT NULL`, for a
-/// column anonymized to NULL. Only a `NOT NULL` outside the quoted name,
-/// strings and comment counts; there is at most one.
-fn without_not_null(definition: &str) -> String {
+/// Where `token` first occurs in a column definition outside the quoted name,
+/// strings and comment, as a whole word.
+fn find_unquoted(definition: &str, token: &str) -> Option<usize> {
     let bytes = definition.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0;
@@ -174,13 +177,87 @@ fn without_not_null(definition: &str) -> String {
             None => {
                 if c == b'`' || c == b'\'' || c == b'"' {
                     quote = Some(c);
-                } else if definition[i..].starts_with(" NOT NULL")
-                    && !definition[i + " NOT NULL".len()..]
+                } else if definition[i..].starts_with(token)
+                    && !definition[i + token.len()..]
                         .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                 {
-                    return format!("{}{}", &definition[..i], &definition[i + " NOT NULL".len()..]);
+                    return Some(i);
                 }
             }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A column definition from `SHOW CREATE TABLE` without its `NOT NULL`, for a
+/// column anonymized to NULL. Only a `NOT NULL` outside the quoted name,
+/// strings and comment counts; there is at most one.
+fn without_not_null(definition: &str) -> String {
+    match find_unquoted(definition, " NOT NULL") {
+        Some(i) => format!("{}{}", &definition[..i], &definition[i + " NOT NULL".len()..]),
+        None => definition.to_string(),
+    }
+}
+
+/// Column types MySQL gives a default only as an expression, `DEFAULT ('')`.
+fn takes_only_expression_defaults(type_name: &str) -> bool {
+    type_name.ends_with("TEXT")
+        || type_name.ends_with("BLOB")
+        || matches!(
+            type_name,
+            "JSON"
+                | "GEOMETRY"
+                | "POINT"
+                | "LINESTRING"
+                | "POLYGON"
+                | "MULTIPOINT"
+                | "MULTILINESTRING"
+                | "MULTIPOLYGON"
+                | "GEOMETRYCOLLECTION"
+        )
+}
+
+/// A literal default in expression form: `DEFAULT ''` becomes `DEFAULT ('')`.
+///
+/// MariaDB allows and renders a literal default on a TEXT or BLOB column;
+/// MySQL rejects it ("can't have a default value") and only takes an
+/// expression, which MariaDB accepts too. `DEFAULT NULL` and a default that is
+/// already an expression are left alone.
+fn literal_default_as_expression(definition: &str) -> String {
+    let Some(at) = find_unquoted(definition, " DEFAULT") else {
+        return definition.to_string();
+    };
+    let start = at + " DEFAULT ".len();
+    let rest = &definition[start.min(definition.len())..];
+    // An optional charset introducer (`_utf8mb4'...'`), then a quoted literal.
+    let quote_at = if rest.starts_with('\'') {
+        0
+    } else if rest.starts_with('_') {
+        match rest.find('\'') {
+            Some(q) if rest[1..q].chars().all(|c| c.is_ascii_alphanumeric()) => q,
+            _ => return definition.to_string(),
+        }
+    } else {
+        return definition.to_string();
+    };
+    // The literal ends at the first unescaped, undoubled closing quote.
+    let bytes = rest.as_bytes();
+    let mut i = quote_at + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 1,
+            b'\'' => {
+                let end = start + i + 1;
+                return format!(
+                    "{}({}){}",
+                    &definition[..start],
+                    &definition[start..end],
+                    &definition[end..]
+                );
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -406,7 +483,10 @@ fn value_to_sql(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{column_difference, index_ddl, table_options_ddl, without_not_null};
+    use super::{
+        column_difference, index_ddl, literal_default_as_expression, table_options_ddl,
+        takes_only_expression_defaults, without_not_null,
+    };
     use jibs_protocol::{ColumnDef, IndexColumn, IndexDef, IndexKind, TableOptions};
 
     fn source_col(name: &str, full_type: &str) -> ColumnDef {
@@ -482,6 +562,34 @@ mod tests {
             ..TableOptions::default()
         };
         assert_eq!(table_options_ddl(&options), r" COMMENT='Stores'' \\ list'");
+    }
+
+    #[test]
+    fn literal_text_defaults_become_expressions() {
+        // As MariaDB renders them.
+        assert_eq!(
+            literal_default_as_expression("`body` text NOT NULL DEFAULT '' COMMENT 'Body'"),
+            "`body` text NOT NULL DEFAULT ('') COMMENT 'Body'"
+        );
+        assert_eq!(
+            literal_default_as_expression("`v` mediumtext DEFAULT 'it''s \\' here'"),
+            "`v` mediumtext DEFAULT ('it''s \\' here')"
+        );
+        assert_eq!(
+            literal_default_as_expression("`v` text DEFAULT _utf8mb4'x'"),
+            "`v` text DEFAULT (_utf8mb4'x')"
+        );
+        // Already an expression (MySQL), NULL, or none: unchanged.
+        for definition in [
+            "`v` text NOT NULL DEFAULT (_utf8mb4'')",
+            "`v` text DEFAULT NULL",
+            "`v` text NOT NULL COMMENT 'DEFAULT ''x'''",
+        ] {
+            assert_eq!(literal_default_as_expression(definition), definition);
+        }
+        assert!(takes_only_expression_defaults("LONGTEXT"));
+        assert!(takes_only_expression_defaults("JSON"));
+        assert!(!takes_only_expression_defaults("VARCHAR"));
     }
 
     #[test]
