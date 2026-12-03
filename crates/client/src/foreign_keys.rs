@@ -38,6 +38,26 @@ fn escape_ident(name: &str) -> String {
     name.replace('`', "``")
 }
 
+/// The `ON DELETE` / `ON UPDATE` clauses of a foreign key, leaving out the
+/// default action. MariaDB reports an unspecified action as RESTRICT and MySQL
+/// as NO ACTION; InnoDB treats the two the same. Spelled out, MySQL shows
+/// `ON UPDATE RESTRICT` where the source had nothing, and Magento reads
+/// `... REFERENCES t (c) ON UPDATE RESTRICT` (with `ON DELETE NO ACTION` left
+/// out) as a different key than it declared.
+fn fk_actions(update_rule: &str, delete_rule: &str) -> String {
+    let is_default = |rule: &str| {
+        rule.eq_ignore_ascii_case("RESTRICT") || rule.eq_ignore_ascii_case("NO ACTION")
+    };
+    let mut clauses = String::new();
+    if !is_default(delete_rule) {
+        clauses.push_str(&format!(" ON DELETE {}", delete_rule));
+    }
+    if !is_default(update_rule) {
+        clauses.push_str(&format!(" ON UPDATE {}", update_rule));
+    }
+    clauses
+}
+
 /// Build the ALTER TABLE statement that recreates a foreign key
 fn build_fk_ddl(fk: &ForeignKeyDef) -> String {
     let quote_list = |cols: &[String]| {
@@ -48,15 +68,14 @@ fn build_fk_ddl(fk: &ForeignKeyDef) -> String {
     };
     format!(
         "ALTER TABLE `{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) \
-         REFERENCES `{}`.`{}` ({}) ON UPDATE {} ON DELETE {}",
+         REFERENCES `{}`.`{}` ({}){}",
         escape_ident(&fk.table),
         escape_ident(&fk.constraint),
         quote_list(&fk.columns),
         escape_ident(&fk.ref_schema),
         escape_ident(&fk.ref_table),
         quote_list(&fk.ref_columns),
-        fk.update_rule,
-        fk.delete_rule
+        fk_actions(&fk.update_rule, &fk.delete_rule)
     )
 }
 
@@ -245,14 +264,13 @@ fn build_source_fk_ddl(fk: &SourceForeignKey) -> String {
     };
     format!(
         "ALTER TABLE `{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) \
-         REFERENCES `{}` ({}) ON UPDATE {} ON DELETE {}",
+         REFERENCES `{}` ({}){}",
         escape_ident(&fk.table),
         escape_ident(&fk.constraint),
         quote_list(&fk.columns),
         escape_ident(&fk.ref_table),
         quote_list(&fk.ref_columns),
-        fk.update_rule,
-        fk.delete_rule
+        fk_actions(&fk.update_rule, &fk.delete_rule)
     )
 }
 
@@ -320,7 +338,7 @@ mod tests {
         assert_eq!(
             build_fk_ddl(&fk),
             "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) \
-             REFERENCES `imported`.`users` (`id`) ON UPDATE CASCADE ON DELETE SET NULL"
+             REFERENCES `imported`.`users` (`id`) ON DELETE SET NULL ON UPDATE CASCADE"
         );
     }
     #[test]
@@ -338,7 +356,7 @@ mod tests {
         assert_eq!(
             build_fk_ddl(&fk),
             "ALTER TABLE `weird``table` ADD CONSTRAINT `fk_multi` FOREIGN KEY (`a`, `b`) \
-             REFERENCES `db`.`parent` (`x`, `y`) ON UPDATE NO ACTION ON DELETE RESTRICT"
+             REFERENCES `db`.`parent` (`x`, `y`)"
         );
     }
 
@@ -359,7 +377,7 @@ mod tests {
             build_source_fk_ddl(&fk),
             "ALTER TABLE `sales_order` ADD CONSTRAINT `SALES_ORDER_STORE_ID` \
              FOREIGN KEY (`store_id`) REFERENCES `store` (`store_id`) \
-             ON UPDATE CASCADE ON DELETE SET NULL"
+             ON DELETE SET NULL ON UPDATE CASCADE"
         );
     }
 
@@ -377,7 +395,7 @@ mod tests {
         assert_eq!(
             build_source_fk_ddl(&fk),
             "ALTER TABLE `child` ADD CONSTRAINT `fk_c` FOREIGN KEY (`a`, `b`) \
-             REFERENCES `parent` (`x`, `y`) ON UPDATE NO ACTION ON DELETE RESTRICT"
+             REFERENCES `parent` (`x`, `y`)"
         );
     }
 }
