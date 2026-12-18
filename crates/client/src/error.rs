@@ -23,11 +23,6 @@ pub enum ClientError {
     #[error("SSH error during {operation}: {message}")]
     Ssh { operation: String, message: String },
 
-    /// The remote jibs server closed its output, with what it last wrote on
-    /// stderr (its own error, when it had one).
-    #[error("the jibs server on the remote host stopped: {0}")]
-    ServerStopped(String),
-
     #[error("MySQL error during {operation}: {source}")]
     MySqlWithContext {
         operation: String,
