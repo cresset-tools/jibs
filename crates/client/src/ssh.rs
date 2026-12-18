@@ -233,14 +233,19 @@ impl SshSession {
                 message: format!("Failed to start ssh: {}", e),
             })?;
 
-        // Spawn a background task to drain stderr and log it
+        // Drain stderr in the background: log it, and keep its last lines
+        // for the error when the server stops.
         let stderr = child.stderr.take().unwrap();
+        let stderr_tail = StderrTail::default();
+        let tail = stderr_tail.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::warn!("Remote stderr: {}", line);
+                tail.push(line);
             }
+            tail.close();
         });
 
         let stdin = child.stdin.take().unwrap();
@@ -250,6 +255,7 @@ impl SshSession {
             _child: child,
             stdin: Some(stdin),
             stdout: Some(stdout),
+            stderr_tail,
         })
     }
 
@@ -336,6 +342,60 @@ pub struct RemoteProcess {
     _child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<tokio::process::ChildStdout>,
+    stderr_tail: StderrTail,
+}
+
+/// The last lines a remote process wrote on stderr.
+#[derive(Clone, Default)]
+struct StderrTail {
+    lines: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    closed: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl StderrTail {
+    const KEEP: usize = 10;
+
+    fn push(&self, line: String) {
+        if line.trim().is_empty() {
+            return;
+        }
+        let mut lines = self.lines.lock().unwrap();
+        if lines.len() == Self::KEEP {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+
+    /// stderr reached its end.
+    fn close(&self) {
+        self.closed.notify_one();
+    }
+
+    /// The error for a read that found the process's stdout closed. Waits a
+    /// moment for stderr to end too: the server writes its error there just
+    /// before exiting, and stdout may close first.
+    async fn stopped(&self, read_error: std::io::Error) -> ClientError {
+        if read_error.kind() != std::io::ErrorKind::UnexpectedEof {
+            return ClientError::Ssh {
+                operation: "read from process".to_string(),
+                message: read_error.to_string(),
+            };
+        }
+        ClientError::ServerStopped(
+            self.last_words()
+                .await
+                .unwrap_or_else(|| "it wrote nothing on stderr".to_string()),
+        )
+    }
+
+    /// The last lines on stderr once it has ended (or after a moment),
+    /// `None` when there were none.
+    async fn last_words(&self) -> Option<String> {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.closed.notified())
+            .await;
+        let lines = self.lines.lock().unwrap();
+        (!lines.is_empty()).then(|| lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+    }
 }
 
 impl RemoteProcess {
@@ -375,15 +435,16 @@ impl RemoteProcess {
             operation: "read from process".to_string(),
             message: "stdout already taken by split()".to_string(),
         })?;
-        stdout.read_exact(buf).await.map_err(|e| ClientError::Ssh {
-            operation: "read from process".to_string(),
-            message: format!(
-                "Unexpected EOF (expected {} bytes): {}",
-                buf.len(),
-                e
-            ),
-        })?;
+        if let Err(e) = stdout.read_exact(buf).await {
+            return Err(self.stderr_tail.stopped(e).await);
+        }
         Ok(())
+    }
+
+    /// For a read that found stdout closed: the process's error from its
+    /// stderr, if it wrote one.
+    pub async fn stopped_with_error(&self) -> Option<ClientError> {
+        self.stderr_tail.last_words().await.map(ClientError::ServerStopped)
     }
 
     /// Split into independent reader and writer halves for concurrent I/O.
@@ -391,7 +452,10 @@ impl RemoteProcess {
         let stdout = self.stdout.take().expect("stdout already taken");
         let stdin = self.stdin.take().expect("stdin already taken");
         (
-            ProcessReader { reader: stdout },
+            ProcessReader {
+                reader: stdout,
+                stderr_tail: self.stderr_tail.clone(),
+            },
             ProcessWriter { writer: stdin },
         )
     }
@@ -438,18 +502,15 @@ impl ProtocolWrite for ProcessWriter {
 /// Read half of a split RemoteProcess
 pub struct ProcessReader {
     reader: tokio::process::ChildStdout,
+    stderr_tail: StderrTail,
 }
 
 impl ProcessReader {
     /// Read exact number of bytes from the remote process stdout
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        self.reader
-            .read_exact(buf)
-            .await
-            .map_err(|e| ClientError::Ssh {
-                operation: "read from process".to_string(),
-                message: e.to_string(),
-            })?;
+        if let Err(e) = self.reader.read_exact(buf).await {
+            return Err(self.stderr_tail.stopped(e).await);
+        }
         Ok(())
     }
 }
@@ -599,6 +660,50 @@ mod tests {
         let stderr: &[u8] = b"proxy failed: \xff\nno newline at the end";
         let rest = relay_notifications(stderr, |_| panic!("no notification")).await.unwrap();
         assert_eq!(rest, "proxy failed: \u{fffd}\nno newline at the end\n");
+    }
+
+    fn eof() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "early eof")
+    }
+
+    #[tokio::test]
+    async fn a_stopped_server_reports_its_last_stderr_lines() {
+        let tail = StderrTail::default();
+        for i in 0..12 {
+            tail.push(format!("line {i}"));
+        }
+        tail.push("Server error: MySQL error: could not connect".to_string());
+        tail.push("   ".to_string());
+        tail.close();
+        let ClientError::ServerStopped(message) = tail.stopped(eof()).await else {
+            panic!("expected ServerStopped");
+        };
+        let lines: Vec<&str> = message.lines().collect();
+        assert_eq!(lines.len(), StderrTail::KEEP);
+        assert_eq!(lines[0], "line 3");
+        assert_eq!(lines[9], "Server error: MySQL error: could not connect");
+    }
+
+    #[tokio::test]
+    async fn stderr_that_ends_after_stdout_is_still_reported() {
+        let tail = StderrTail::default();
+        let late = tail.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            late.push("Server error: boom".to_string());
+            late.close();
+        });
+        let ClientError::ServerStopped(message) = tail.stopped(eof()).await else {
+            panic!("expected ServerStopped");
+        };
+        assert_eq!(message, "Server error: boom");
+    }
+
+    #[tokio::test]
+    async fn other_read_errors_stay_ssh_errors() {
+        let tail = StderrTail::default();
+        let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        assert!(matches!(tail.stopped(error).await, ClientError::Ssh { .. }));
     }
 
     #[test]

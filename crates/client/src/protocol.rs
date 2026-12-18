@@ -834,6 +834,11 @@ pub(crate) async fn perform_handshake(server: &mut RemoteProcess) -> Result<()> 
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to read server greeting: {}", e))?;
             if n == 0 {
+                // A server that failed to start (a missing library, say)
+                // says why on stderr.
+                if let Some(error) = server.stopped_with_error().await {
+                    return Err(anyhow::Error::from(error));
+                }
                 anyhow::bail!(
                     "Server closed the connection before sending a protocol greeting. \
                      The remote jibs-server is older than this client — \
@@ -906,7 +911,10 @@ pub(crate) async fn recv_message<R: ProtocolRead>(
     server
         .read_exact(&mut len_bytes)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to read message length: {}", e))?;
+        .map_err(|e| match e {
+            crate::error::ClientError::ServerStopped(_) => anyhow::Error::from(e),
+            e => anyhow::anyhow!("Failed to read message length: {}", e),
+        })?;
     let raw_len = u32::from_le_bytes(len_bytes);
     let is_raw_chunk = raw_len & jibs_protocol::RAW_CHUNK_FLAG != 0;
     let len = (raw_len & !jibs_protocol::RAW_CHUNK_FLAG) as usize;
@@ -917,7 +925,10 @@ pub(crate) async fn recv_message<R: ProtocolRead>(
     server
         .read_exact(&mut buffer)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to read message body: {}", e))?;
+        .map_err(|e| match e {
+            crate::error::ClientError::ServerStopped(_) => anyhow::Error::from(e),
+            e => anyhow::anyhow!("Failed to read message body: {}", e),
+        })?;
 
     if is_raw_chunk {
         let chunk = jibs_protocol::decode_data_chunk(buffer)
