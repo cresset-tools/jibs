@@ -302,6 +302,10 @@ fn get_host_key_verification(args: &ConnectionArgs) -> ssh::HostKeyVerification 
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::var_os(ssh::ASKPASS_ENV).is_some() {
+        ssh::askpass();
+    }
+
     // Initialize logging (routes through MultiProgress when progress bars are active)
     tracing_subscriber::fmt()
         .with_writer(progress::ProgressWriter)

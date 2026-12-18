@@ -99,22 +99,46 @@ impl SshSession {
         args.extend(session.base_ssh_args());
         args.push(session.user_host());
 
-        let output = Command::new("ssh")
+        let mut command = Command::new("ssh");
+        command
             .args(&args)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        // In batch mode, and with its stderr not a terminal, ssh tells the
+        // user to touch their security key only through SSH_ASKPASS: point
+        // that at this binary, which hands the message back on ssh's stderr.
+        if let Ok(exe) = std::env::current_exe() {
+            command
+                .env("SSH_ASKPASS", exe)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env(ASKPASS_ENV, "1");
+        }
+        let mut child = command.spawn().map_err(|e| ClientError::Ssh {
+            operation: "connect".to_string(),
+            message: format!("Failed to start ssh: {}", e),
+        })?;
+
+        let stderr = child.stderr.take().expect("ssh stderr is piped");
+        let stderr = relay_notifications(stderr, |message| eprintln!("{message}"))
             .await
             .map_err(|e| ClientError::Ssh {
                 operation: "connect".to_string(),
-                message: format!("Failed to start ssh: {}", e),
+                message: format!("Failed to read ssh's output: {}", e),
             })?;
+        let status = child.wait().await.map_err(|e| ClientError::Ssh {
+            operation: "connect".to_string(),
+            message: format!("Failed to wait for ssh: {}", e),
+        })?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if !status.success() {
             return Err(ClientError::Ssh {
                 operation: "connect".to_string(),
                 message: format!(
                     "Failed to connect to {}:{}: {}",
-                    session.config.host, session.config.port, stderr.trim()
+                    session.config.host,
+                    session.config.port,
+                    stderr.trim()
                 ),
             });
         }
@@ -465,6 +489,57 @@ impl ProcessWriter {
     }
 }
 
+/// Set when ssh runs this binary as its SSH_ASKPASS program.
+pub const ASKPASS_ENV: &str = "JIBS_SSH_ASKPASS";
+
+/// Marks a line on ssh's stderr that came from [`askpass`].
+const NOTIFICATION_PREFIX: &str = "jibs-ssh-notification: ";
+
+/// What this binary does when ssh runs it as SSH_ASKPASS. Notifications, such
+/// as "Confirm user presence for key ...", go back on stderr (which is ssh's)
+/// to be shown by [`relay_notifications`]. A prompt for a secret gets no
+/// answer: jibs runs ssh in batch mode and never types passwords.
+pub fn askpass() -> ! {
+    let notification = std::env::var("SSH_ASKPASS_PROMPT").as_deref() == Ok("none");
+    if notification {
+        let message: Vec<String> = std::env::args().skip(1).collect();
+        eprintln!("{NOTIFICATION_PREFIX}{}", message.join(" "));
+        std::process::exit(0);
+    }
+    std::process::exit(1);
+}
+
+/// Read ssh's stderr to the end. Notifications from [`askpass`] go to `show`
+/// as they arrive; everything else is returned, for an error message.
+async fn relay_notifications<R>(stderr: R, mut show: impl FnMut(&str)) -> std::io::Result<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+
+    // Lines as bytes: ssh's stderr may carry output that isn't UTF-8 (from a
+    // ProxyCommand, say), which must not hide the error itself.
+    let mut reader = tokio::io::BufReader::new(stderr);
+    let mut rest = String::new();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes).await? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        let line = line.trim_end_matches(['\n', '\r']);
+        match line.strip_prefix(NOTIFICATION_PREFIX) {
+            Some(message) => show(message),
+            None => {
+                rest.push_str(line);
+                rest.push('\n');
+            }
+        }
+    }
+    Ok(rest)
+}
+
 /// Compute SHA256 hash of data and return hex string
 pub fn compute_hash(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -505,6 +580,25 @@ mod tests {
         assert_eq!(path, format!("/home/deploy/.cache/jibs/jibs-{}", &hash[..16]));
         assert_eq!(get_server_path("/home/deploy/.cache/jibs/", b"binary"), path);
         assert_ne!(get_server_path("/home/deploy/.cache/jibs", b"other"), path);
+    }
+
+    #[tokio::test]
+    async fn notifications_are_shown_and_the_rest_kept() {
+        let stderr: &[u8] = b"jibs-ssh-notification: Confirm user presence for key ED25519-SK SHA256:abc\r\n\
+            Permission denied (publickey).\r\n";
+        let mut shown = Vec::new();
+        let rest = relay_notifications(stderr, |m| shown.push(m.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(shown, ["Confirm user presence for key ED25519-SK SHA256:abc"]);
+        assert_eq!(rest, "Permission denied (publickey).\n");
+    }
+
+    #[tokio::test]
+    async fn stderr_that_isnt_utf8_is_kept() {
+        let stderr: &[u8] = b"proxy failed: \xff\nno newline at the end";
+        let rest = relay_notifications(stderr, |_| panic!("no notification")).await.unwrap();
+        assert_eq!(rest, "proxy failed: \u{fffd}\nno newline at the end\n");
     }
 
     #[test]
