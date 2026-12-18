@@ -19,7 +19,7 @@ use mysql::prelude::*;
 use mysql::{Conn, Opts};
 use tracing::info;
 
-use jibs_protocol::{AnonymizeRule, ColumnDef, ForeignKeyDef, PreserveRule, SetRule, TriggerDef};
+use jibs_protocol::{AnonymizeRule, ColumnDef, ForeignKeyDef, PreserveRule, SetRule, TriggerDef, ViewDef};
 
 use crate::checkpoint::{
     backup_preserved_rows, find_backup_tables, preserve_match_for, restore_preserved_rows, Checkpoint,
@@ -35,6 +35,7 @@ use crate::loader::{warn_dropped_rows, wait_for_load, DdlResult, LoaderPool, Pen
 use crate::preserve::TableKeys;
 use crate::sql::execute_set_block;
 use crate::triggers::apply_triggers;
+use crate::views::apply_views;
 
 /// Maximum number of in-flight load chunks before we drain completed ones.
 /// Bounds memory while keeping the pool busy across tables.
@@ -272,6 +273,10 @@ fn load_and_finalize<R: Read>(
         }
     }
 
+    // The tables are in: create the source's views, before post-processing so
+    // `after` statements can use them. With --keep-tables existing ones stay.
+    apply_views(conn, &loaded.views, !keep_tables)?;
+
     // Plan-level post-processing: upsert `set` blocks then `after` SQL.
     if !loaded.sets.is_empty() {
         info!("Executing {} set blocks", loaded.sets.len());
@@ -301,6 +306,8 @@ struct Loaded {
     foreign_keys: Option<Vec<ForeignKeyDef>>,
     /// Source-schema triggers to recreate after load.
     triggers: Vec<TriggerDef>,
+    /// Source-schema views to create once the tables are loaded.
+    views: Vec<ViewDef>,
 }
 
 /// Drive the dump records through the loader pool.
@@ -318,6 +325,7 @@ fn load_records<R: Read>(
     let mut after_statements: Vec<String> = Vec::new();
     let mut foreign_keys: Option<Vec<ForeignKeyDef>> = None;
     let mut triggers: Vec<TriggerDef> = Vec::new();
+    let mut views: Vec<ViewDef> = Vec::new();
     let mut tables_loaded = 0usize;
     let mut rows_loaded = 0u64;
     // Rows sent but not inserted (silent duplicate-key skips), summed per table.
@@ -418,6 +426,9 @@ fn load_records<R: Read>(
             DumpRecord::Triggers { triggers: t } => {
                 triggers = t;
             }
+            DumpRecord::Views { views: v } => {
+                views = v;
+            }
             DumpRecord::End => {
                 saw_end = true;
                 break;
@@ -456,6 +467,7 @@ fn load_records<R: Read>(
         after_statements,
         foreign_keys,
         triggers,
+        views,
     })
 }
 

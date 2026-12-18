@@ -24,7 +24,7 @@ use bincode::{Decode, Encode};
 use jibs_protocol::framing::{bincode_config, write_message_noflush};
 use jibs_protocol::{
     AnonymizeRule, AnonymizeTarget, ColumnDef, ColumnFlags, CompressionMode, ForeignKeyDef, IndexDef,
-    PreserveMatch, PreserveRule, SetRule, TableOptions, TriggerDef,
+    PreserveMatch, PreserveRule, SetRule, TableOptions, TriggerDef, ViewDef,
 };
 
 /// Magic bytes at the start of every `.jibsdump` file.
@@ -46,6 +46,9 @@ pub(crate) const MAGIC: &[u8; 8] = b"JIBSDUMP";
 /// v6 added each column's source definition (default, ON UPDATE, comment) and
 /// place in the primary key, and the table comment: [`DumpRecord::Table`] moved to the end of the enum again;
 /// the v5 table record decodes as [`DumpRecord::TableV5`].
+/// v7 sends views as views: [`DumpRecord::Views`] carries their definitions
+/// (last in the enum, so v6 records keep their indices), and a view is no
+/// longer written as a table with a copy of its rows.
 ///
 /// Compatibility policy: a jibs build loads dumps of its own version and the one
 /// before it (N and N-1), so producers and consumers of published dumps can
@@ -55,10 +58,10 @@ pub(crate) const MAGIC: &[u8; 8] = b"JIBSDUMP";
 /// `test/dump-fixture.jibs`): on a bump, add the new version's fixture and keep
 /// the previous one loading. v3 is the first version under this policy; nothing
 /// reads v1 or v2.
-pub(crate) const FORMAT_VERSION: u16 = 6;
+pub(crate) const FORMAT_VERSION: u16 = 7;
 
 /// Oldest format version this build still reads (N-1, see above).
-pub(crate) const MIN_FORMAT_VERSION: u16 = 5;
+pub(crate) const MIN_FORMAT_VERSION: u16 = 6;
 
 /// Length of the fixed preamble: 8-byte magic + 2-byte version.
 const PREAMBLE_LEN: usize = 10;
@@ -122,9 +125,8 @@ pub(crate) enum DumpRecord {
     /// indices of the v3 records stay the same.
     Manifest { preserves: Vec<PreserveRule> },
     /// The v5 table record (columns without their definition, options without
-    /// the comment). Frozen: only read from v5 dumps, and
-    /// [`DumpReader::next_record`] turns it into a [`DumpRecord::Table`], so
-    /// callers never see it.
+    /// the comment). Frozen: v5 dumps are no longer read, but the variant
+    /// keeps the indices of the records after it.
     TableV5 {
         name: String,
         columns: Vec<ColumnDefV5>,
@@ -151,6 +153,11 @@ pub(crate) enum DumpRecord {
         /// carried only so `load` recreates the exact same table definition.
         anon_rules: Option<Vec<DumpAnonymizeRule>>,
     },
+    /// Views from the source schema (none that are ignored), created once the
+    /// tables are loaded. Written once (even empty), just before `End`. Last
+    /// in the enum (v7) so the variant indices of the v6 records stay the
+    /// same.
+    Views { views: Vec<ViewDef> },
 }
 
 /// A column as v4 and v5 dumps encode it (frozen layout): no `definition`.
@@ -357,6 +364,16 @@ impl<W: Write> DumpWriter<W> {
         Ok(())
     }
 
+    /// Write the source schema's views, created on load once the tables are
+    /// in place.
+    pub(crate) fn write_views(&mut self, views: &[ViewDef]) -> Result<()> {
+        let rec = DumpRecord::Views {
+            views: views.to_vec(),
+        };
+        write_message_noflush(&mut self.inner, &rec)?;
+        Ok(())
+    }
+
     /// Write the source schema's triggers, recreated on load after all data is
     /// in place.
     pub(crate) fn write_triggers(&mut self, triggers: &[TriggerDef]) -> Result<()> {
@@ -454,27 +471,9 @@ impl<R: Read> DumpReader<R> {
             DumpRecord::TableV4 { .. } => {
                 bail!("v4 table record in a v{MIN_FORMAT_VERSION}+ dump")
             }
-            DumpRecord::TableV5 {
-                name,
-                columns,
-                indexes,
-                options,
-                anon_rules,
-            } => DumpRecord::Table {
-                name,
-                columns: columns.into_iter().map(ColumnDef::from).collect(),
-                indexes,
-                options: TableOptions {
-                    engine: options.engine,
-                    charset: options.charset,
-                    collation: options.collation,
-                    row_format: options.row_format,
-                    auto_increment: options.auto_increment,
-                    // v5 didn't carry table comments.
-                    comment: None,
-                },
-                anon_rules,
-            },
+            DumpRecord::TableV5 { .. } => {
+                bail!("v5 table record in a v{MIN_FORMAT_VERSION}+ dump")
+            }
             rec => rec,
         }))
     }
@@ -763,6 +762,35 @@ mod tests {
         assert!(matches!(r.next_record().unwrap().unwrap(), DumpRecord::End));
     }
 
+    #[test]
+    fn roundtrip_views() {
+        let views = vec![jibs_protocol::ViewDef {
+            name: "order_totals".to_string(),
+            statement: "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `order_totals` AS select 1 AS `one`"
+                .to_string(),
+            character_set_client: "utf8mb4".to_string(),
+            collation_connection: "utf8mb4_0900_ai_ci".to_string(),
+        }];
+
+        let mut buf = Vec::new();
+        {
+            let mut w = DumpWriter::new(&mut buf).unwrap();
+            w.write_views(&views).unwrap();
+            w.finish().unwrap();
+        }
+
+        let mut r = open(buf).unwrap();
+        match r.next_record().unwrap().unwrap() {
+            DumpRecord::Views { views } => {
+                assert_eq!(views.len(), 1);
+                assert_eq!(views[0].name, "order_totals");
+                assert_eq!(views[0].collation_connection, "utf8mb4_0900_ai_ci");
+            }
+            other => panic!("expected Views, got {other:?}"),
+        }
+        assert!(matches!(r.next_record().unwrap().unwrap(), DumpRecord::End));
+    }
+
     /// A stream truncated mid-record must be an error, not a clean end.
     #[test]
     fn truncation_is_an_error_not_clean_eof() {
@@ -831,6 +859,7 @@ mod tests {
         (4, include_bytes!("../tests/fixtures/dump-v4.jibsdump")),
         (5, include_bytes!("../tests/fixtures/dump-v5.jibsdump")),
         (6, include_bytes!("../tests/fixtures/dump-v6.jibsdump")),
+        (7, include_bytes!("../tests/fixtures/dump-v7.jibsdump")),
     ];
 
     #[test]
@@ -855,7 +884,7 @@ mod tests {
             let (mut manifest, mut tables, mut chunks, mut table_ends) = (0, 0, 0, 0);
             let (mut post_process, mut foreign_keys, mut end) = (0, 0, 0);
             let (mut counters, mut triggers) = (0, 0);
-            let (mut definitions, mut comments) = (0, 0);
+            let (mut definitions, mut comments, mut views) = (0, 0, 0);
             while let Some(rec) = r
                 .next_record()
                 .unwrap_or_else(|e| panic!("v{version} fixture failed to decode: {e:#}"))
@@ -913,6 +942,15 @@ mod tests {
                         assert!(!t.is_empty());
                         triggers += 1;
                     }
+                    DumpRecord::Views { views: v } => {
+                        let order_totals = v.iter().find(|v| v.name == "order_totals");
+                        assert!(
+                            order_totals.is_some_and(|v| v.statement.contains(" VIEW ")
+                                && !v.statement.contains("DEFINER=")),
+                            "v{version}: {v:?}"
+                        );
+                        views += 1;
+                    }
                     DumpRecord::End => end += 1,
                 }
             }
@@ -927,9 +965,16 @@ mod tests {
             } else {
                 assert_eq!(counters, 0, "v{version} decoded with counters it never had");
             }
+            // v7 writes Views unconditionally, and no view as a table.
+            assert_eq!(views, usize::from(*version >= 7), "v{version}");
             if *version >= 6 {
-                // Every table but the seed's view, which has no column list to read.
-                assert_eq!(definitions, tables - 1, "v{version}: tables without column definitions");
+                // v6 wrote the seed's view as a table, without column definitions.
+                let view_tables = usize::from(*version == 6);
+                assert_eq!(
+                    definitions,
+                    tables - view_tables,
+                    "v{version}: tables without column definitions"
+                );
                 assert!(comments > 0, "v{version} fixture carries no table comments");
             } else {
                 assert_eq!((definitions, comments), (0, 0), "v{version} decoded with v6 fields");

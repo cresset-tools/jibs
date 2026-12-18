@@ -13,6 +13,7 @@ mod mysql;
 mod traversal;
 mod triggers;
 mod tsv;
+mod views;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader};
@@ -256,6 +257,18 @@ fn run() -> Result<()> {
         return Err(ServerError::Config(message));
     }
 
+    // Capture the views the target recreates (not ignored ones): they are
+    // sent as views, not copied as tables.
+    let views: Vec<jibs_protocol::ViewDef> = conn
+        .capture_views()
+        .unwrap_or_else(|e| {
+            eprintln!("Warning: could not capture views: {}", e);
+            Vec::new()
+        })
+        .into_iter()
+        .filter(|v| !plan.ignored_tables.contains(&v.name))
+        .collect();
+
     // Negotiate compression
     let compression = negotiate_compression(client_compression);
 
@@ -324,6 +337,7 @@ fn run() -> Result<()> {
                             // Partial run — don't assert an FK set to reconstruct.
                             foreign_keys: Vec::new(),
                             triggers: Vec::new(),
+                            views: Vec::new(),
                         });
                         let _ = listener_handle.join();
                         return Ok(());
@@ -346,6 +360,7 @@ fn run() -> Result<()> {
                 metrics,
                 foreign_keys,
                 triggers,
+                views,
             })?;
 
             // Wait for listener thread (will get Shutdown from client)

@@ -158,7 +158,7 @@ jobs:
 
       # Every source table the config does not ignore must exist locally,
       # including one the aggregate reaches without finding a row in it
-      # (order_notes) and a view (order_totals).
+      # (order_notes), and the view (order_totals) must be a view again.
       - name: Verify the aggregate import created every table
         run: |
           remote=$(docker exec jibs-remote mysql -N -u root -premote_root_pass production -e "SHOW TABLES" | grep -vxE 'sessions|order_audit' | sort)
@@ -166,6 +166,11 @@ jobs:
           missing=$(comm -23 <(echo "$remote") <(echo "$imported"))
           if [ -n "$missing" ]; then
             echo "::error::Tables missing after the aggregate import: $missing"
+            exit 1
+          fi
+          view=$(docker exec jibs-local mysql -N -u root -plocal_root_pass imported -e "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'imported' AND TABLE_NAME = 'order_totals'")
+          if [ "$view" != "VIEW" ]; then
+            echo "::error::order_totals is not a view after the aggregate import (got: $view)"
             exit 1
           fi
           fks=$(docker exec jibs-local mysql -N -u root -plocal_root_pass imported -e "SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'imported' AND TABLE_NAME = 'order_notes'")
@@ -225,12 +230,35 @@ jobs:
             exit 1
           fi
 
+      # A view is recreated as a view: over the one an earlier run left, and
+      # over a local table of its name. Loading a v6 dump, which carries the
+      # view as a table, drops the local view instead of failing on its name.
+      - name: Views over existing views and tables
+        run: |
+          L() { docker exec jibs-local mysql -N -u root -plocal_root_pass imported -e "$1"; }
+          kind() { L "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA='imported' AND TABLE_NAME='order_totals'"; }
+          expect() {
+            if [ "$(kind)" != "$2" ]; then
+              echo "::error::$1: order_totals is '$(kind)', expected $2"
+              exit 1
+            fi
+          }
+          LOCAL=mysql://root:local_root_pass@127.0.0.1:3308/imported
+          ./target/debug/jibs import test/import-all.jibs $JIBS_CONN --dump-to "$RUNNER_TEMP/views.jibsdump"
+          ./target/debug/jibs load "$RUNNER_TEMP/views.jibsdump" --local-mysql $LOCAL --parallel 4 --clean
+          expect "load over an existing view" VIEW
+          L "DROP VIEW order_totals; CREATE TABLE order_totals (user_id INT)"
+          ./target/debug/jibs import test/import-all.jibs $JIBS_CONN --clean
+          expect "import over a local table" VIEW
+          ./target/debug/jibs load crates/client/tests/fixtures/dump-v6.jibsdump --local-mysql $LOCAL --parallel 4 --clean
+          expect "v6 dump over an existing view" "BASE TABLE"
+
       # Mirrors test/test-resume.sh: seed a local-only row that a preserve rule
       # protects, crash the import so the backup table exists but the restore
       # hasn't happened, then resume.
       #
       # --fail-after-tables must equal the total checkpointed table count (the
-      # 12 seed tables and views minus ignored sessions = 11): with --parallel 4 the table
+      # 13 seed tables minus ignored sessions = 12; the view is not a table): with --parallel 4 the table
       # completion order is a race, so any smaller threshold can fire before
       # users was reached, leaving no _jibs_preserve_ backup. After the last
       # checkpoint the crash is still before post-processing, so the backup
@@ -255,8 +283,8 @@ jobs:
 
       - name: Resume test (simulated crash)
         run: |
-          if ./target/debug/jibs import test/import-resume-test.jibs $JIBS_CONN --fail-after-tables 11; then
-            echo "::error::Import was expected to crash after 11 tables but succeeded (did the seed schema gain tables? Keep --fail-after-tables equal to the checkpointed table count)"
+          if ./target/debug/jibs import test/import-resume-test.jibs $JIBS_CONN --fail-after-tables 12; then
+            echo "::error::Import was expected to crash after 12 tables but succeeded (did the seed schema gain tables? Keep --fail-after-tables equal to the checkpointed table count)"
             exit 1
           fi
           backup=$(docker exec jibs-local mysql -N -u root -plocal_root_pass imported -e "SHOW TABLES LIKE '_jibs_preserve_%'")

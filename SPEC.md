@@ -523,6 +523,9 @@ for example Magento's mview changelog tables (`exclude_data /_cl$/`).
 An aggregate whose root table is ignored is a configuration error. Relations
 into ignored tables are not followed.
 
+`ignore_table` applies to views too: an ignored view is not created, and a
+local one of that name is left alone.
+
 ### Full Tables
 
 Force tables to be imported in full even when they are reachable from an
@@ -1028,7 +1031,8 @@ With `--keep-tables` an import does for every table what `get` does for its
 aggregates: a table that already exists locally is left as it is and the
 incoming rows are merged in (a row with the same primary or unique key is
 replaced, other local rows stay), its foreign keys and triggers are not
-touched, and only tables that are missing are created from the source. It is
+touched, and only tables (and views) that are missing are created from the
+source. It is
 meant for a target that was prepared in advance, such as a schema-only copy or
 a filesystem clone of one: creating tables is most of what an import of a
 small subset costs (on a shop with 826 tables, 79 s recreating them against
@@ -1043,6 +1047,16 @@ tables are recreated once all data is loaded (so they don't fire during the
 load), in their original firing order and under the `sql_mode` they were
 created with. They are created without a `DEFINER`, so the importing user owns
 them: the source's definer usually doesn't exist locally.
+
+Views are created as views, not copied as tables: once the tables are loaded
+(and before `set` and `after`, which can use them), each source view is
+created from its `SHOW CREATE VIEW` statement without the `DEFINER`, under the
+character set and collation it was created with. A local view or table with
+its name is replaced. A view over another view is created after it. A view
+that can't be created (for example over an ignored table that doesn't exist
+locally) is warned about with its statement, like a trigger. When the source
+has a table where the target has a view of that name, the view is dropped
+before the table is created.
 
 ### Examples
 
