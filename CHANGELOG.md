@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.13.0](https://github.com/cresset-tools/jibs/compare/jibs-v0.12.0...jibs-v0.13.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **jibs:** dumps are format v7. Older jibs can't load them; upgrade the loading side first. This version still loads v6 dumps, but no longer v5. The protocol version is 7.
+* **jibs:** a `localhost` MySQL URL without a port no longer connects over TCP. It needs the server's Unix socket; for TCP, use `127.0.0.1` or give the port.
+
+### Features
+
+* **jibs:** connect to localhost through the socket; clearer connection errors ([#64](https://github.com/cresset-tools/jibs/issues/64)) ([c833f7a](https://github.com/cresset-tools/jibs/commit/c833f7a6d8f56d21a74d0dd956193fd09195d28f))
+
+
+### Bug Fixes
+
+* **jibs:** create views as views instead of copying them into tables ([#65](https://github.com/cresset-tools/jibs/issues/65)) ([eb70ec0](https://github.com/cresset-tools/jibs/commit/eb70ec0a98ae491a4741eb09c6a809ee826438db))
+
 ## [0.12.0](https://github.com/cresset-tools/jibs/compare/jibs-v0.11.1...jibs-v0.12.0) (2026-12-03)
 
 
