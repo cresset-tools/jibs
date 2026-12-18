@@ -24,13 +24,20 @@ pub(crate) fn create_table(
 ) -> Result<()> {
     use jibs_protocol::AnonymizeTarget;
 
-    if upsert {
-        if table_exists(conn, table)? {
+    match local_object_type(conn, table)?.as_deref() {
+        // A local view where the source has a table (or a dump from before
+        // views were sent as views): DROP TABLE leaves a view alone, and
+        // CREATE TABLE then fails because the name is taken.
+        Some("VIEW") => {
+            info!("Dropping the local view `{}`: it is a table in the source", table);
+            conn.query_drop(format!("DROP VIEW {}", quote_identifier(table)))?;
+        }
+        Some(_) if upsert => {
             debug!("Table {} already exists, keeping it for upsert", table);
             return Ok(());
         }
-    } else {
-        conn.query_drop(format!("DROP TABLE IF EXISTS `{}`", table))?;
+        Some(_) => conn.query_drop(format!("DROP TABLE {}", quote_identifier(table)))?,
+        None => {}
     }
 
     let mut column_defs = Vec::new();
@@ -311,6 +318,21 @@ fn index_ddl(idx: &IndexDef) -> String {
 /// Load TSV data into a table using LOAD DATA LOCAL INFILE
 
 /// Whether `table` exists in the current database.
+/// What a name is in the local database: `BASE TABLE`, `VIEW` (or another
+/// `TABLE_TYPE`), or `None` when nothing has it.
+pub(crate) fn local_object_type(conn: &mut Conn, name: &str) -> Result<Option<String>> {
+    Ok(conn.exec_first(
+        "SELECT TABLE_TYPE FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+        (name,),
+    )?)
+}
+
+/// A name in backquotes, for SQL.
+pub(crate) fn quote_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
 pub(crate) fn table_exists(conn: &mut Conn, table: &str) -> Result<bool> {
     let found: Option<String> = conn.exec_first(
         "SELECT TABLE_NAME FROM information_schema.TABLES \

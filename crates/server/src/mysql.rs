@@ -7,7 +7,7 @@ use mysql::{Conn, Row, Value as MySqlValue};
 
 use jibs_protocol::{
     ColumnDef, ColumnFlags, ExecutionPlan, ForeignKeyDef, IndexColumn, IndexDef, IndexKind,
-    Relation, TableInfo, TableOptions, TriggerDef,
+    Relation, TableInfo, TableOptions, TriggerDef, ViewDef,
 };
 
 use crate::error::{Result, ServerError};
@@ -55,10 +55,18 @@ impl MySqlConnection {
         })
     }
 
-    /// Get all table names in the database
+    /// Get all table names in the database: base tables only. Views are not
+    /// tables to copy; [`Self::capture_views`] reads them.
     pub fn get_all_table_names(&mut self) -> Result<Vec<String>> {
-        let table_names: Vec<String> = self.conn.query("SHOW TABLES")?;
-        Ok(table_names)
+        let rows: Vec<(String, String)> =
+            self.conn.query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'")?;
+        Ok(rows.into_iter().map(|(name, _type)| name).collect())
+    }
+
+    /// The names of the views in the database.
+    pub fn get_view_names(&mut self) -> Result<Vec<String>> {
+        let rows: Vec<(String, String)> = self.conn.query("SHOW FULL TABLES WHERE Table_type = 'VIEW'")?;
+        Ok(rows.into_iter().map(|(name, _type)| name).collect())
     }
 
     /// Discover tables and their metadata.
@@ -73,6 +81,13 @@ impl MySqlConnection {
         let ignored_regexes = compile_patterns(&plan.ignored_patterns)?;
         let excluded_regexes = compile_patterns(&plan.excluded_patterns)?;
         let full_regexes = compile_patterns(&plan.full_patterns)?;
+        // `ignore_table` patterns apply to views too: an ignored view is left
+        // alone on the target.
+        for view_name in self.get_view_names()? {
+            if ignored_regexes.iter().any(|re| re.is_match(&view_name)) {
+                plan.ignored_tables.insert(view_name);
+            }
+        }
         for table_name in &table_names {
             if ignored_regexes.iter().any(|re| re.is_match(table_name)) {
                 plan.ignored_tables.insert(table_name.clone());
@@ -529,6 +544,42 @@ impl MySqlConnection {
                 sql_mode,
             })
             .collect())
+    }
+
+    /// Capture the source schema's views, for the target to create after the
+    /// tables are loaded. A view that can't be read (no SHOW VIEW privilege,
+    /// or a view over a table that no longer exists) is warned about and
+    /// skipped.
+    pub fn capture_views(&mut self) -> Result<Vec<ViewDef>> {
+        let mut views = Vec::new();
+        for name in self.get_view_names()? {
+            // SHOW CREATE VIEW: View, Create View, character_set_client,
+            // collation_connection.
+            let row: Option<Row> = match self
+                .conn
+                .query_first(format!("SHOW CREATE VIEW `{}`", escape_identifier(&name)))
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    eprintln!("Warning: could not read view `{}`: {}", name, e);
+                    continue;
+                }
+            };
+            let Some(row) = row.filter(|row| row.len() >= 4) else {
+                eprintln!("Warning: could not read view `{}`", name);
+                continue;
+            };
+            let column = |i: usize| -> String {
+                row.get_opt::<String, _>(i).and_then(|v| v.ok()).unwrap_or_default()
+            };
+            views.push(ViewDef {
+                name: name.clone(),
+                statement: crate::views::without_definer(&column(1)),
+                character_set_client: column(2),
+                collation_connection: column(3),
+            });
+        }
+        Ok(views)
     }
 
     /// Get cached primary key for a table

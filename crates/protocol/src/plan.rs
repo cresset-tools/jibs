@@ -420,6 +420,25 @@ pub struct TriggerDef {
     pub sql_mode: String,
 }
 
+/// A view in the source schema. Views carry no data of their own: the target
+/// gets the view itself, created after the tables it reads from, not a table
+/// with a copy of its rows.
+#[derive(Debug, Clone, Default, Encode, Decode)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ViewDef {
+    /// View name.
+    pub name: String,
+    /// The `CREATE VIEW` statement from `SHOW CREATE VIEW`, without its
+    /// `DEFINER` clause (the source's definer usually doesn't exist locally),
+    /// so the view is owned by the importing user.
+    pub statement: String,
+    /// `character_set_client` the view was created under.
+    pub character_set_client: String,
+    /// `collation_connection` the view was created under; string literals in
+    /// the definition take it.
+    pub collation_connection: String,
+}
+
 /// A secondary index on a table. The PRIMARY KEY is never represented here — it
 /// is emitted from [`ColumnDef::is_primary_key`]; this covers every other index
 /// (unique and non-unique), which the loader would otherwise drop.

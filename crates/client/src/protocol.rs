@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 use jibs_protocol::{
     ClientMessage, ColumnDef, CompressionMode, ExecutionPlan, ForeignKeyDef, MessageWriter,
-    PreserveRule, ServerMessage, ServerMetrics, TriggerDef,
+    PreserveRule, ServerMessage, ServerMetrics, TriggerDef, ViewDef,
 };
 
 use crate::checkpoint::{
@@ -28,6 +28,7 @@ use crate::preserve::TableKeys;
 use crate::progress::ImportProgress;
 use crate::sql::{create_table, execute_set_block};
 use crate::ssh::{ProtocolRead, ProtocolWrite, RemoteProcess};
+use crate::views::apply_views;
 
 // ============================================================================
 // Import Configuration and Main Entry Point
@@ -226,6 +227,9 @@ pub(crate) struct ImportStats {
     /// Source-schema triggers reported on `Done`, recreated after the import.
     /// Empty on interruption.
     pub(crate) source_triggers: Vec<TriggerDef>,
+    /// Source-schema views reported on `Done`, created once the tables are
+    /// loaded. Empty on interruption.
+    pub(crate) source_views: Vec<ViewDef>,
 }
 
 /// Apply get function invocations for the `get` command
@@ -256,6 +260,7 @@ pub(crate) async fn run_protocol(
         table_durations: Vec::new(),
         source_foreign_keys: Vec::new(),
         source_triggers: Vec::new(),
+        source_views: Vec::new(),
     };
 
     let mut client_metrics = ClientMetrics::new();
@@ -667,11 +672,12 @@ async fn run_protocol_inner(
                 }
             }
 
-            ServerMessage::Done { table_dispositions, metrics: server_metrics, foreign_keys, triggers } => {
+            ServerMessage::Done { table_dispositions, metrics: server_metrics, foreign_keys, triggers, views } => {
                 // Source-schema FKs and triggers to reconstruct once loading
                 // finishes (applied by the caller, after the pool has drained).
                 stats.source_foreign_keys = foreign_keys;
                 stats.source_triggers = triggers;
+                stats.source_views = views;
 
                 // Drain any remaining pending DDLs
                 for (tbl, ddl_rx) in pending_ddls.drain() {
@@ -772,6 +778,11 @@ async fn run_protocol_inner(
             }
         }
     }
+
+    // Every table is loaded: create the source's views, before
+    // post-processing so `after` statements can use them. Without upsert they
+    // replace what has their names; with it, existing ones are kept.
+    apply_views(local_conn, &stats.source_views, !upsert)?;
 
     // Restore preserved rows from backup tables
     // On resume, we need to restore from any existing backup tables too

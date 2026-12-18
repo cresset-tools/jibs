@@ -22,6 +22,7 @@ mod protocol;
 mod report;
 mod sql;
 mod triggers;
+mod views;
 mod json_config;
 mod metrics;
 mod progress;
