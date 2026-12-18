@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use mysql::prelude::*;
-use mysql::{Conn, Opts};
+use mysql::Conn;
 use tracing::{debug, info};
 
 use jibs_protocol::{
@@ -187,8 +187,8 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
         "Connecting to local MySQL: {}",
         redact_mysql_url(&config.local_mysql)
     );
-    let local_opts = Opts::from_url(&config.local_mysql)
-        .map_err(|e| anyhow::anyhow!("Invalid local MySQL URL: {}", e))?;
+    let local_opts = jibs_mysql_opts::opts(&config.local_mysql)
+        .map_err(|e| anyhow::anyhow!("local MySQL: {}", e))?;
     let mut local_conn = Conn::new(local_opts)?;
 
     // Check for existing state from a previous interrupted import

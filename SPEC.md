@@ -1004,6 +1004,22 @@ anything connects.
 | `--metrics` | Print detailed timing metrics |
 | `--report` | Print a report of the slowest tables |
 
+### MySQL URLs
+
+`--remote-mysql` (on the remote host) and `--local-mysql` connect the way the
+`mysql` command-line client does:
+
+| Host in the URL | Connects to |
+|-----------------|-------------|
+| `?socket=/path/to/mysqld.sock` | That Unix socket |
+| `localhost`, no port | The local server's Unix socket: the one `MYSQL_UNIX_PORT` names, else `socket` in the `[client]` option files (read with `my_print_defaults`). When neither names one, the first that exists of `/var/run/mysqld/mysqld.sock`, `/run/mysqld/mysqld.sock`, `/var/lib/mysql/mysql.sock` and `/tmp/mysql.sock`. A named socket that doesn't exist, or no socket at all, is an error |
+| `localhost:<port>` or `?port=` | TCP to `127.0.0.1:<port>` (a tunnel or container, as in MariaDB's client) |
+| Any other host | TCP |
+
+A TCP connection stays TCP (it does not switch to the server's socket).
+Setting it up gives up after 10 seconds unless the URL sets
+`tcp_connect_timeout_ms`; looking up the host name comes before that.
+
 ### Import-Specific Options
 
 | Option | Description |

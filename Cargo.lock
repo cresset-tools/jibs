@@ -754,6 +754,7 @@ dependencies = [
  "crossbeam-channel",
  "hex",
  "indicatif",
+ "jibs_mysql_opts",
  "jibs_parser",
  "jibs_protocol",
  "mysql",
@@ -767,6 +768,14 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "zstd",
+]
+
+[[package]]
+name = "jibs_mysql_opts"
+version = "0.12.0"
+dependencies = [
+ "mysql",
+ "url",
 ]
 
 [[package]]
@@ -790,6 +799,7 @@ version = "0.12.0"
 dependencies = [
  "hex",
  "itoa",
+ "jibs_mysql_opts",
  "jibs_protocol",
  "mysql",
  "rand",

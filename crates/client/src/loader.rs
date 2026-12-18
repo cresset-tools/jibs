@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use mysql::prelude::*;
-use mysql::{Conn, LocalInfileHandler, Opts};
+use mysql::{Conn, LocalInfileHandler};
 use tracing::{debug, info, warn};
 
 use jibs_protocol::{ColumnDef, CompressionMode, IndexDef, TableOptions};
@@ -81,10 +81,9 @@ impl LoaderPool {
 
             let handle = std::thread::spawn(move || {
                 // Connect to MySQL
-                let opts = match Opts::from_url(&url) {
+                let opts = match jibs_mysql_opts::opts(&url) {
                     Ok(o) => o,
-                    Err(e) => {
-                        let msg = format!("Invalid MySQL URL: {}", e);
+                    Err(msg) => {
                         let _ = init_reporter.send((worker_id, WorkerInitResult::Failed(msg)));
                         return;
                     }

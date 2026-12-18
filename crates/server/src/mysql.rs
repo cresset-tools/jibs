@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use mysql::prelude::*;
-use mysql::{Conn, Opts, Row, Value as MySqlValue};
+use mysql::{Conn, Row, Value as MySqlValue};
 
 use jibs_protocol::{
     ColumnDef, ColumnFlags, ExecutionPlan, ForeignKeyDef, IndexColumn, IndexDef, IndexKind,
@@ -41,8 +41,7 @@ pub struct MySqlConnection {
 impl MySqlConnection {
     /// Connect to MySQL using a connection URL
     pub fn connect(url: &str) -> Result<Self> {
-        let opts = Opts::from_url(url)
-            .map_err(|e| ServerError::Config(format!("Invalid MySQL URL: {}", e)))?;
+        let opts = jibs_mysql_opts::opts(url).map_err(ServerError::Config)?;
 
         let conn = Conn::new(opts)?;
 
