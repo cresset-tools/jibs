@@ -31,7 +31,7 @@ mod ssh;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
@@ -478,9 +478,11 @@ fn collect_vars(
 ) -> Result<std::collections::HashMap<String, String>> {
     let mut merged: std::collections::HashMap<String, String> = vars.into_iter().collect();
     if let Some(var_file) = var_file {
-        let content = std::fs::read_to_string(var_file)?;
+        let content = std::fs::read_to_string(var_file)
+            .with_context(|| format!("cannot read var file {}", var_file.display()))?;
         let file_vars: std::collections::HashMap<String, serde_json::Value> =
-            serde_json::from_str(&content)?;
+            serde_json::from_str(&content)
+                .with_context(|| format!("invalid var file {}", var_file.display()))?;
         for (k, v) in file_vars {
             merged.entry(k).or_insert_with(|| match v {
                 serde_json::Value::String(s) => s,
@@ -517,7 +519,8 @@ fn run_check(args: CheckArgs) -> Result<()> {
 
     // Validate .jibs DSL: parse, then fully resolve. Declared variables
     // without a value get placeholders and are reported below.
-    let source = std::fs::read_to_string(&args.config)?;
+    let source = std::fs::read_to_string(&args.config)
+        .with_context(|| format!("cannot read jibs file {}", args.config.display()))?;
 
     let program = match jibs_parser::parse(&source) {
         Ok(program) => program,
@@ -619,7 +622,8 @@ fn run_plan(args: PlanArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&plan)?);
     } else {
         // Parse as .jibs DSL
-        let source = std::fs::read_to_string(&args.config)?;
+        let source = std::fs::read_to_string(&args.config)
+            .with_context(|| format!("cannot read jibs file {}", args.config.display()))?;
 
         let program = jibs_parser::parse(&source).map_err(|errors| {
             eprint!("{}", render_parse_errors(&args.config, &source, &errors));
