@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use mysql::prelude::*;
-use mysql::{Conn, Row, Value as MySqlValue};
+use mysql::{Conn, Opts, Row, Value as MySqlValue};
 
 use jibs_protocol::{
     ColumnDef, ColumnFlags, ExecutionPlan, ForeignKeyDef, IndexColumn, IndexDef, IndexKind,
-    Relation, TableInfo, TableOptions, TriggerDef, ViewDef,
+    Relation, TableInfo, TableOptions,
 };
 
 use crate::error::{Result, ServerError};
@@ -34,14 +34,13 @@ pub struct MySqlConnection {
     indexes: HashMap<String, Vec<IndexDef>>,
     /// Cached table-level options
     table_options: HashMap<String, TableOptions>,
-    /// Cached `SHOW CREATE TABLE` output (`None` for a view or when unreadable)
-    create_ddl: HashMap<String, Option<String>>,
 }
 
 impl MySqlConnection {
     /// Connect to MySQL using a connection URL
     pub fn connect(url: &str) -> Result<Self> {
-        let opts = jibs_mysql_opts::opts(url).map_err(ServerError::Config)?;
+        let opts = Opts::from_url(url)
+            .map_err(|e| ServerError::Config(format!("Invalid MySQL URL: {}", e)))?;
 
         let conn = Conn::new(opts)?;
 
@@ -51,22 +50,13 @@ impl MySqlConnection {
             primary_keys: HashMap::new(),
             indexes: HashMap::new(),
             table_options: HashMap::new(),
-            create_ddl: HashMap::new(),
         })
     }
 
-    /// Get all table names in the database: base tables only. Views are not
-    /// tables to copy; [`Self::capture_views`] reads them.
+    /// Get all table names in the database
     pub fn get_all_table_names(&mut self) -> Result<Vec<String>> {
-        let rows: Vec<(String, String)> =
-            self.conn.query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'")?;
-        Ok(rows.into_iter().map(|(name, _type)| name).collect())
-    }
-
-    /// The names of the views in the database.
-    pub fn get_view_names(&mut self) -> Result<Vec<String>> {
-        let rows: Vec<(String, String)> = self.conn.query("SHOW FULL TABLES WHERE Table_type = 'VIEW'")?;
-        Ok(rows.into_iter().map(|(name, _type)| name).collect())
+        let table_names: Vec<String> = self.conn.query("SHOW TABLES")?;
+        Ok(table_names)
     }
 
     /// Discover tables and their metadata.
@@ -81,13 +71,6 @@ impl MySqlConnection {
         let ignored_regexes = compile_patterns(&plan.ignored_patterns)?;
         let excluded_regexes = compile_patterns(&plan.excluded_patterns)?;
         let full_regexes = compile_patterns(&plan.full_patterns)?;
-        // `ignore_table` patterns apply to views too: an ignored view is left
-        // alone on the target.
-        for view_name in self.get_view_names()? {
-            if ignored_regexes.iter().any(|re| re.is_match(&view_name)) {
-                plan.ignored_tables.insert(view_name);
-            }
-        }
         for table_name in &table_names {
             if ignored_regexes.iter().any(|re| re.is_match(table_name)) {
                 plan.ignored_tables.insert(table_name.clone());
@@ -184,10 +167,6 @@ impl MySqlConnection {
         }
 
         let pk = self.get_primary_key(table)?;
-        let definitions = self
-            .get_create_ddl(table)?
-            .map(|ddl| column_definitions_from_ddl(&ddl))
-            .unwrap_or_default();
 
         let rows: Vec<Row> = self.conn.exec(
             r#"
@@ -218,21 +197,7 @@ impl MySqlConnection {
             let column_type: String = row.get_opt("COLUMN_TYPE").and_then(|r| r.ok()).unwrap_or_default();
             let extra: String = row.get_opt("EXTRA").and_then(|r| r.ok()).unwrap_or_default();
 
-            let primary_key_position = pk.iter().position(|c| c == &name).map(|p| p as u32);
-            let is_primary_key = primary_key_position.is_some();
-            // A generated column is recreated as a plain one (its values are
-            // loaded like any other), so its definition, with the generation
-            // expression, isn't carried. MySQL marks an expression default
-            // DEFAULT_GENERATED, which is not a generated column.
-            let extra_upper = extra.to_uppercase();
-            let generated = ["VIRTUAL GENERATED", "STORED GENERATED", "PERSISTENT GENERATED"]
-                .iter()
-                .any(|kind| extra_upper.contains(kind));
-            let definition = if generated {
-                None
-            } else {
-                definitions.get(&name).cloned()
-            };
+            let is_primary_key = pk.contains(&name);
 
             let flags = ColumnFlags {
                 unsigned: column_type.contains("unsigned"),
@@ -251,8 +216,6 @@ impl MySqlConnection {
                 charset,
                 collation,
                 flags,
-                definition,
-                primary_key_position,
             });
         }
 
@@ -354,7 +317,7 @@ impl MySqlConnection {
 
         let row: Option<Row> = self.conn.exec_first(
             r#"
-            SELECT ENGINE, TABLE_COLLATION, ROW_FORMAT, TABLE_TYPE, TABLE_COMMENT
+            SELECT ENGINE, TABLE_COLLATION, ROW_FORMAT
             FROM INFORMATION_SCHEMA.TABLES
             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
             "#,
@@ -372,45 +335,19 @@ impl MySqlConnection {
                 .map(str::to_string);
             opts.collation = collation;
             opts.row_format = row.get_opt("ROW_FORMAT").and_then(|r| r.ok());
-            // A view's comment is the word VIEW, not something to copy.
-            let table_type: Option<String> = row.get_opt("TABLE_TYPE").and_then(|r| r.ok());
-            if table_type.as_deref() == Some("BASE TABLE") {
-                opts.comment = row
-                    .get_opt::<String, _>("TABLE_COMMENT")
-                    .and_then(|r| r.ok())
-                    .filter(|comment| !comment.is_empty());
-            }
 
             // The counter comes from SHOW CREATE TABLE, not INFORMATION_SCHEMA:
             // MySQL 8 caches the latter for up to a day, and even uncached it
             // reports one less than the real counter until the table is first
             // opened after a server restart.
-            opts.auto_increment = self
-                .get_create_ddl(table)?
-                .and_then(|ddl| auto_increment_from_ddl(&ddl));
+            let create: Option<(String, String)> = self
+                .conn
+                .query_first(format!("SHOW CREATE TABLE `{}`", escape_identifier(table)))?;
+            opts.auto_increment = create.and_then(|(_, ddl)| auto_increment_from_ddl(&ddl));
         }
 
         self.table_options.insert(table.to_string(), opts.clone());
         Ok(opts)
-    }
-
-    /// The table's `SHOW CREATE TABLE` statement, or `None` for a view.
-    ///
-    /// Read by position, not as a two-column row: for a view the statement
-    /// answers four columns (the view, its definition, and two connection
-    /// settings), and Magento has one in every install (`inventory_stock_1`).
-    fn get_create_ddl(&mut self, table: &str) -> Result<Option<String>> {
-        if let Some(ddl) = self.create_ddl.get(table) {
-            return Ok(ddl.clone());
-        }
-        let create: Option<Row> = self
-            .conn
-            .query_first(format!("SHOW CREATE TABLE `{}`", escape_identifier(table)))?;
-        let ddl = create
-            .filter(|row| row.len() == 2)
-            .and_then(|row| row.get_opt::<String, _>(1).and_then(|ddl| ddl.ok()));
-        self.create_ddl.insert(table.to_string(), ddl.clone());
-        Ok(ddl)
     }
 
     /// Discover foreign key constraints from MySQL's INFORMATION_SCHEMA.
@@ -521,67 +458,6 @@ impl MySqlConnection {
         Ok(defs)
     }
 
-    /// Capture the source schema's triggers in creation order: per table, timing
-    /// and event, `ACTION_ORDER` is the order they fire in, and recreating them
-    /// in that order reproduces it.
-    pub fn capture_triggers(&mut self) -> Result<Vec<TriggerDef>> {
-        type TriggerRow = (String, String, String, String, String, String);
-        let rows: Vec<TriggerRow> = self.conn.query(
-            "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, \
-                    ACTION_STATEMENT, SQL_MODE \
-             FROM information_schema.TRIGGERS \
-             WHERE TRIGGER_SCHEMA = DATABASE() \
-             ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER",
-        )?;
-        Ok(rows
-            .into_iter()
-            .map(|(name, table, timing, event, statement, sql_mode)| TriggerDef {
-                name,
-                table,
-                timing,
-                event,
-                statement,
-                sql_mode,
-            })
-            .collect())
-    }
-
-    /// Capture the source schema's views, for the target to create after the
-    /// tables are loaded. A view that can't be read (no SHOW VIEW privilege,
-    /// or a view over a table that no longer exists) is warned about and
-    /// skipped.
-    pub fn capture_views(&mut self) -> Result<Vec<ViewDef>> {
-        let mut views = Vec::new();
-        for name in self.get_view_names()? {
-            // SHOW CREATE VIEW: View, Create View, character_set_client,
-            // collation_connection.
-            let row: Option<Row> = match self
-                .conn
-                .query_first(format!("SHOW CREATE VIEW `{}`", escape_identifier(&name)))
-            {
-                Ok(row) => row,
-                Err(e) => {
-                    eprintln!("Warning: could not read view `{}`: {}", name, e);
-                    continue;
-                }
-            };
-            let Some(row) = row.filter(|row| row.len() >= 4) else {
-                eprintln!("Warning: could not read view `{}`", name);
-                continue;
-            };
-            let column = |i: usize| -> String {
-                row.get_opt::<String, _>(i).and_then(|v| v.ok()).unwrap_or_default()
-            };
-            views.push(ViewDef {
-                name: name.clone(),
-                statement: crate::views::without_definer(&column(1)),
-                character_set_client: column(2),
-                collation_connection: column(3),
-            });
-        }
-        Ok(views)
-    }
-
     /// Get cached primary key for a table
     pub fn get_cached_primary_key(&self, table: &str) -> Option<&Vec<String>> {
         self.primary_keys.get(table)
@@ -629,47 +505,6 @@ fn auto_increment_from_ddl(ddl: &str) -> Option<u64> {
     let rest = &options[options.find(" AUTO_INCREMENT=")? + " AUTO_INCREMENT=".len()..];
     let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
     digits.parse().ok()
-}
-
-/// Each column's definition in `SHOW CREATE TABLE` output, by column name:
-/// the whole line, without its trailing comma.
-///
-/// Column definitions are the lines of the column list that start with a
-/// backquoted name; keys and constraints start with a keyword. Newlines inside
-/// comments and defaults are escaped, so a definition is always one line, and
-/// a doubled backquote is a backquote in the name.
-fn column_definitions_from_ddl(ddl: &str) -> HashMap<String, String> {
-    let mut definitions = HashMap::new();
-    for line in ddl.lines().skip(1) {
-        if line.starts_with(')') {
-            break;
-        }
-        let definition = line.trim_start();
-        let Some(rest) = definition.strip_prefix('`') else {
-            continue;
-        };
-        let mut name = String::new();
-        let mut chars = rest.chars().peekable();
-        let mut closed = false;
-        while let Some(c) = chars.next() {
-            if c == '`' {
-                if chars.peek() == Some(&'`') {
-                    chars.next();
-                    name.push('`');
-                } else {
-                    closed = true;
-                    break;
-                }
-            } else {
-                name.push(c);
-            }
-        }
-        if closed {
-            let definition = definition.strip_suffix(',').unwrap_or(definition);
-            definitions.insert(name, definition.to_string());
-        }
-    }
-    definitions
 }
 
 /// Escape a MySQL identifier (table name, column name) for use in queries
@@ -765,43 +600,6 @@ mod tests {
     fn reads_auto_increment_table_option() {
         let ddl = "CREATE TABLE `products` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `note` varchar(9) DEFAULT ')',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=1000 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY HASH (`id`)\nPARTITIONS 4 */";
         assert_eq!(super::auto_increment_from_ddl(ddl), Some(1000));
-    }
-
-    #[test]
-    fn reads_column_definitions() {
-        // MySQL 8, with a comment holding a comma, a quote and a backquote, and
-        // a backquote in a column name.
-        let ddl = "CREATE TABLE `store` (\n  `store_id` smallint unsigned NOT NULL AUTO_INCREMENT COMMENT 'Store ID',\n  `website_id` smallint unsigned NOT NULL DEFAULT '0' COMMENT 'Website, it''s `id`',\n  `odd``name` varchar(9) DEFAULT NULL,\n  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\n  PRIMARY KEY (`store_id`),\n  KEY `STORE_WEBSITE_ID` (`website_id`),\n  CONSTRAINT `FK` FOREIGN KEY (`website_id`) REFERENCES `store_website` (`website_id`)\n) ENGINE=InnoDB COMMENT='Stores'";
-        let defs = super::column_definitions_from_ddl(ddl);
-        assert_eq!(defs.len(), 4);
-        assert_eq!(
-            defs["store_id"],
-            "`store_id` smallint unsigned NOT NULL AUTO_INCREMENT COMMENT 'Store ID'"
-        );
-        assert_eq!(
-            defs["website_id"],
-            "`website_id` smallint unsigned NOT NULL DEFAULT '0' COMMENT 'Website, it''s `id`'"
-        );
-        assert_eq!(defs["odd`name"], "`odd``name` varchar(9) DEFAULT NULL");
-        assert_eq!(
-            defs["updated_at"],
-            "`updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"
-        );
-    }
-
-    #[test]
-    fn reads_mariadb_column_definitions() {
-        let ddl = "CREATE TABLE `t` (\n  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,\n  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),\n  `data` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`data`)),\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci";
-        let defs = super::column_definitions_from_ddl(ddl);
-        assert_eq!(defs.len(), 3);
-        assert_eq!(
-            defs["created_at"],
-            "`created_at` timestamp NOT NULL DEFAULT current_timestamp()"
-        );
-        assert_eq!(
-            defs["data"],
-            "`data` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`data`))"
-        );
     }
 
     #[test]

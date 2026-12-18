@@ -331,16 +331,6 @@ pub struct ColumnDef {
     pub collation: Option<String>,
     /// Column flags (unsigned, zerofill, etc.)
     pub flags: ColumnFlags,
-    /// The column's definition as the source renders it in `SHOW CREATE
-    /// TABLE` (`` `name` type ... DEFAULT ... ON UPDATE ... COMMENT '...' ``).
-    /// The other fields can't express defaults, `ON UPDATE` or comments, and a
-    /// copy without them rejects inserts that leave a NOT NULL column out.
-    /// `None` for a generated column, which is recreated as a plain column so
-    /// its values can be loaded, and when the source's DDL couldn't be read.
-    pub definition: Option<String>,
-    /// The column's place in the primary key (0 for the first), which for a
-    /// composite key need not be its place in the table.
-    pub primary_key_position: Option<u32>,
 }
 
 impl ColumnDef {
@@ -394,49 +384,6 @@ pub struct ForeignKeyDef {
     pub update_rule: String,
     /// `ON DELETE` action.
     pub delete_rule: String,
-}
-
-/// A trigger in the source schema, recreated on the target after all data is
-/// loaded (so it doesn't fire during the load). Carried as its parts rather
-/// than `SHOW CREATE TRIGGER` text so the target's statement carries no
-/// `DEFINER`: the source's definer usually doesn't exist locally, and naming
-/// another user needs privileges a local import doesn't have.
-#[derive(Debug, Clone, Default, Encode, Decode)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TriggerDef {
-    /// Trigger name (unique per schema).
-    pub name: String,
-    /// Table the trigger is attached to.
-    pub table: String,
-    /// `BEFORE` or `AFTER`.
-    pub timing: String,
-    /// `INSERT`, `UPDATE` or `DELETE`.
-    pub event: String,
-    /// The trigger body (`ACTION_STATEMENT`): a single statement or a
-    /// `BEGIN ... END` block.
-    pub statement: String,
-    /// `sql_mode` the trigger was created under; its body is parsed and runs
-    /// with it, so it is recreated under the same mode.
-    pub sql_mode: String,
-}
-
-/// A view in the source schema. Views carry no data of their own: the target
-/// gets the view itself, created after the tables it reads from, not a table
-/// with a copy of its rows.
-#[derive(Debug, Clone, Default, Encode, Decode)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ViewDef {
-    /// View name.
-    pub name: String,
-    /// The `CREATE VIEW` statement from `SHOW CREATE VIEW`, without its
-    /// `DEFINER` clause (the source's definer usually doesn't exist locally),
-    /// so the view is owned by the importing user.
-    pub statement: String,
-    /// `character_set_client` the view was created under.
-    pub character_set_client: String,
-    /// `collation_connection` the view was created under; string literals in
-    /// the definition take it.
-    pub collation_connection: String,
 }
 
 /// A secondary index on a table. The PRIMARY KEY is never represented here — it
@@ -500,6 +447,4 @@ pub struct TableOptions {
     /// import is usually far below the source's — so new local rows reuse ids
     /// (and sequence-driven numbers) that already exist upstream.
     pub auto_increment: Option<u64>,
-    /// The table's comment, unquoted; `None` when it has none.
-    pub comment: Option<String>,
 }
