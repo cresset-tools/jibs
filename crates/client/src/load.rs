@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::Receiver;
 use mysql::prelude::*;
-use mysql::{Conn, Opts};
+use mysql::Conn;
 use tracing::info;
 
 use jibs_protocol::{AnonymizeRule, ColumnDef, ForeignKeyDef, PreserveRule, SetRule, TriggerDef};
@@ -123,8 +123,8 @@ pub(crate) fn run_load(config: LoadConfig) -> Result<()> {
         "Connecting to local MySQL: {}",
         redact_mysql_url(&config.local_mysql)
     );
-    let opts = Opts::from_url(&config.local_mysql)
-        .map_err(|e| anyhow::anyhow!("Invalid local MySQL URL: {}", e))?;
+    let opts = jibs_mysql_opts::opts(&config.local_mysql)
+        .map_err(|e| anyhow::anyhow!("local MySQL: {}", e))?;
     let mut conn = Conn::new(opts)?;
 
     conn.query_drop("SET FOREIGN_KEY_CHECKS = 0")?;

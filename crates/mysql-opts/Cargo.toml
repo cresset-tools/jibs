@@ -1,0 +1,16 @@
+[package]
+name = "jibs_mysql_opts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "How Jibs reaches MySQL from a connection URL"
+
+[dependencies]
+# The server's minimal feature set; the client adds its own.
+mysql = { version = "25", default-features = false, features = ["minimal-rust"] }
+url = "2.1"
+
+# Not distributed: a library of the client and the server.
+[package.metadata.dist]
+dist = false

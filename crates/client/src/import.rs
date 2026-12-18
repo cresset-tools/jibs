@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mysql::prelude::*;
-use mysql::{Conn, Opts};
+use mysql::Conn;
 use tracing::{debug, info};
 
 use jibs_protocol::{
@@ -82,8 +82,10 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
         // Load additional variables from file if specified
         let mut vars = config.vars.clone();
         if let Some(var_file) = &config.var_file {
-            let content = std::fs::read_to_string(var_file)?;
-            let file_vars: HashMap<String, serde_json::Value> = serde_json::from_str(&content)?;
+            let content = std::fs::read_to_string(var_file)
+                .with_context(|| format!("cannot read var file {}", var_file.display()))?;
+            let file_vars: HashMap<String, serde_json::Value> = serde_json::from_str(&content)
+                .with_context(|| format!("invalid var file {}", var_file.display()))?;
             for (k, v) in file_vars {
                 vars.entry(k).or_insert_with(|| match v {
                     serde_json::Value::String(s) => s,
@@ -106,7 +108,8 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
             (plan, Vec::new())
         } else {
             // Parse as .jibs DSL
-            let source = std::fs::read_to_string(config_path)?;
+            let source = std::fs::read_to_string(config_path)
+                .with_context(|| format!("cannot read jibs file {}", config_path.display()))?;
             let program = jibs_parser::parse(&source).map_err(|errors| {
                 anyhow::anyhow!(
                     "{} parse error{} in {}:\n{}",
@@ -184,8 +187,8 @@ pub async fn run_import(config: ImportConfig) -> Result<()> {
         "Connecting to local MySQL: {}",
         redact_mysql_url(&config.local_mysql)
     );
-    let local_opts = Opts::from_url(&config.local_mysql)
-        .map_err(|e| anyhow::anyhow!("Invalid local MySQL URL: {}", e))?;
+    let local_opts = jibs_mysql_opts::opts(&config.local_mysql)
+        .map_err(|e| anyhow::anyhow!("local MySQL: {}", e))?;
     let mut local_conn = Conn::new(local_opts)?;
 
     // Check for existing state from a previous interrupted import
