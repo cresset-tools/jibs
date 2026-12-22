@@ -432,7 +432,7 @@ impl<'tokens, 'src> Parser<'tokens, 'src> {
         Ok(patterns)
     }
 
-    /// aggregate name { root table [where] [order by] [limit] [exclude] [root_only] }
+    /// aggregate name { root table [where] [order by] [limit] [exclude] [root_only] [optional] }
     fn aggregate_stmt(&mut self) -> Result<StatementKind<'src>, ParseError> {
         self.pos += 1;
         let name = self.expect_ident("an aggregate name")?;
@@ -441,6 +441,7 @@ impl<'tokens, 'src> Parser<'tokens, 'src> {
         let root = self.expect_ident("the root table name")?;
 
         let (where_clause, order_by, limit, exclude_tables, root_only) = self.query_clauses()?;
+        let optional = self.eat(&Token::Optional);
 
         self.expect(Token::RBrace, "'}' to close the aggregate block")?;
         Ok(StatementKind::Aggregate(AggregateBlock {
@@ -451,6 +452,7 @@ impl<'tokens, 'src> Parser<'tokens, 'src> {
             limit,
             exclude_tables,
             root_only,
+            optional,
         }))
     }
 
@@ -1246,8 +1248,51 @@ mod tests {
                 assert!(block.where_clause.is_some());
                 assert!(block.order_by.is_some());
                 assert!(block.limit.is_some());
+                assert!(!block.optional);
             }
             _ => panic!("Expected Aggregate"),
+        }
+    }
+
+    #[test]
+    fn test_aggregate_optional() {
+        let program = parse(r#"
+            aggregate prices {
+                root vendor_prices
+                order by value_id desc
+                limit 10000
+                root_only
+                optional
+            }
+        "#);
+        match &program.statements[0].0.kind {
+            StatementKind::Aggregate(block) => {
+                assert!(block.root_only);
+                assert!(block.optional);
+            }
+            _ => panic!("Expected Aggregate"),
+        }
+
+        let program = parse("aggregate prices { root vendor_prices optional }");
+        match &program.statements[0].0.kind {
+            StatementKind::Aggregate(block) => {
+                assert!(!block.root_only);
+                assert!(block.optional);
+            }
+            _ => panic!("Expected Aggregate"),
+        }
+    }
+
+    #[test]
+    fn test_optional_is_the_last_aggregate_clause() {
+        // Clauses keep their documented order, and `get` bodies take the
+        // aggregate's optional as it is
+        for src in [
+            "aggregate prices { root vendor_prices optional root_only }",
+            "aggregate prices { root vendor_prices optional limit 10 }",
+            "aggregate a { root t }\nget g() { a optional }",
+        ] {
+            assert!(crate::parse(src).is_err(), "should fail: {src}");
         }
     }
 

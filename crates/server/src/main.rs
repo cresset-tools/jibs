@@ -182,6 +182,16 @@ fn run() -> Result<()> {
     // Discover tables and build table info (assigns u16 table IDs)
     let tables = conn.discover_tables(&mut plan)?;
 
+    // `optional` aggregates whose root table this source does not have are
+    // left out, so one config can serve databases with and without the table
+    let source_tables: HashSet<String> = conn.get_all_table_names()?.into_iter().collect();
+    for (name, root) in traversal::drop_missing_optional_aggregates(&mut plan, &source_tables) {
+        eprintln!(
+            "Skipping optional aggregate '{}': root table '{}' does not exist",
+            name, root
+        );
+    }
+
     // Build table name → u16 ID mapping for the wire protocol
     let table_name_to_id: Arc<HashMap<String, u16>> = Arc::new(
         tables.iter().map(|t| (t.name.clone(), t.table_id)).collect(),

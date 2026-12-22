@@ -197,6 +197,8 @@ pub struct AggregateBlock<'src> {
     pub limit: Option<Spanned<LimitValue<'src>>>,
     pub exclude_tables: Vec<TablePattern<'src>>,
     pub root_only: bool,
+    /// Skip the aggregate when its root table does not exist on the source
+    pub optional: bool,
 }
 
 /// Order by clause

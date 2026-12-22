@@ -964,6 +964,7 @@ impl Resolver {
             exclude_tables,
             exclude_patterns,
             root_only: agg_block.root_only,
+            optional: agg_block.optional,
         });
         Ok(())
     }
@@ -1440,6 +1441,24 @@ mod tests {
         assert!(escape.contains("without '..'"), "{escape}");
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn aggregate_optional_reaches_the_plan() {
+        let config = resolve_str(
+            r#"
+            aggregate orders { root sales_order }
+            aggregate prices { root vendor_prices root_only optional }
+            "#,
+        )
+        .unwrap();
+        let optional: Vec<_> = config
+            .plan
+            .aggregates
+            .iter()
+            .map(|a| (a.name.as_str(), a.optional))
+            .collect();
+        assert_eq!(optional, vec![("orders", false), ("prices", true)]);
     }
 
     #[test]

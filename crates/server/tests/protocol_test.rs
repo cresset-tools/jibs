@@ -25,6 +25,7 @@ fn test_echo_mode_parses_init_message() {
             exclude_tables: vec![],
             exclude_patterns: vec![],
             root_only: false,
+            optional: false,
         }],
         excluded_tables: Default::default(),
         excluded_patterns: Default::default(),

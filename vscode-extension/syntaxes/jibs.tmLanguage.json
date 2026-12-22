@@ -228,6 +228,10 @@
           "match": "\\broot_only\\b"
         },
         {
+          "name": "keyword.other.optional.jibs",
+          "match": "\\boptional\\b"
+        },
+        {
           "name": "keyword.control.exclude.aggregate.jibs",
           "match": "(?<=\\b)exclude(?=\\s)"
         },
