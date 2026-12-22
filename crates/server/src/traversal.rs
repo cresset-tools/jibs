@@ -170,6 +170,28 @@ fn expand_exclude_patterns(
     Ok(exclude)
 }
 
+/// Remove the `optional` aggregates whose root table does not exist on the
+/// source, and return their (name, root table) pairs.
+///
+/// `source_tables` must hold every base table on the source, ignored ones
+/// included: an optional aggregate whose root exists but is ignored via
+/// `ignore_table` is kept, so it still fails as a configuration error.
+pub fn drop_missing_optional_aggregates(
+    plan: &mut ExecutionPlan,
+    source_tables: &HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut skipped = Vec::new();
+    plan.aggregates.retain(|aggregate| {
+        if aggregate.optional && !source_tables.contains(&aggregate.root_table) {
+            skipped.push((aggregate.name.clone(), aggregate.root_table.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    skipped
+}
+
 /// Compute the set of tables that could potentially be touched by aggregate BFS.
 ///
 /// Walks the relation graph statically (no MySQL queries) from each aggregate root,
@@ -1667,6 +1689,7 @@ mod tests {
             exclude_tables: vec![],
             exclude_patterns: vec![],
             root_only: false,
+            optional: false,
         }
     }
 
@@ -1729,5 +1752,48 @@ mod tests {
         assert!(result.is_err());
         let msg = result.err().unwrap().to_string();
         assert!(msg.contains("bad"), "error should name the aggregate: {}", msg);
+    }
+    #[test]
+    fn optional_aggregate_with_missing_root_is_dropped() {
+        let mut plan = ExecutionPlan::new();
+        let mut optional = aggregate("prices", "vendor_prices");
+        optional.optional = true;
+        plan.aggregates.push(aggregate("orders", "sales_order"));
+        plan.aggregates.push(optional);
+
+        let skipped = drop_missing_optional_aggregates(&mut plan, &table_set(&["sales_order"]));
+
+        assert_eq!(
+            skipped,
+            vec![("prices".to_string(), "vendor_prices".to_string())]
+        );
+        assert_eq!(plan.aggregates.len(), 1);
+        assert_eq!(plan.aggregates[0].name, "orders");
+    }
+
+    #[test]
+    fn optional_aggregate_with_existing_root_is_kept() {
+        let mut plan = ExecutionPlan::new();
+        let mut optional = aggregate("prices", "vendor_prices");
+        optional.optional = true;
+        plan.aggregates.push(optional);
+
+        let skipped = drop_missing_optional_aggregates(&mut plan, &table_set(&["vendor_prices"]));
+
+        assert!(skipped.is_empty());
+        assert_eq!(plan.aggregates.len(), 1);
+    }
+
+    #[test]
+    fn required_aggregate_with_missing_root_is_kept_to_fail_later() {
+        // Without `optional`, a missing root must still reach the
+        // "is not importable" configuration error.
+        let mut plan = ExecutionPlan::new();
+        plan.aggregates.push(aggregate("prices", "vendor_prices"));
+
+        let skipped = drop_missing_optional_aggregates(&mut plan, &table_set(&["sales_order"]));
+
+        assert!(skipped.is_empty());
+        assert_eq!(plan.aggregates.len(), 1);
     }
 }

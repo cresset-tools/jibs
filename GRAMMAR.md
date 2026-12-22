@@ -198,7 +198,7 @@ full customer_group, store, /^catalog_category/
 ### Aggregate Block
 
 ```ebnf
-aggregate_block = "aggregate" identifier "{" "root" identifier query_clauses "}" ;
+aggregate_block = "aggregate" identifier "{" "root" identifier query_clauses [ "optional" ] "}" ;
 
 query_clauses = [ where_clause ]
                 [ order_by_clause ]
@@ -216,7 +216,8 @@ limit_clause = "limit" ( integer_literal | variable_ref ) ;
 exclude_clause = "exclude" table_pattern { "," table_pattern } ;
 ```
 
-Clauses must appear in the order shown.
+Clauses must appear in the order shown. `optional` belongs to the aggregate
+block only (a get function body takes the referenced aggregate's).
 
 ```jibs
 aggregate orders {
@@ -231,6 +232,14 @@ aggregate products {
     where "entity_id IN (SELECT product_id FROM catalog_category_product WHERE category_id = 42)"
     exclude /^url_rewrite/, catalog_product_flat_1
     root_only
+}
+
+aggregate vendor_prices {
+    root vendor_price
+    order by value_id desc
+    limit 10000
+    root_only
+    optional
 }
 ```
 
@@ -488,9 +497,9 @@ after        aggregate    anonymize    asc          bool
 by           desc         exclude      exclude_data faker
 false        float        full         get          ignore_relation
 ignore_table import       int          limit        match
-null         order        preserve     relation     root
-root_only    set          string       true         var
-when         where
+null         optional     order        preserve     relation
+root         root_only    set          string       true
+var          when         where
 ```
 
 ## Semantic Notes

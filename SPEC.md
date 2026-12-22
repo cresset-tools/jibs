@@ -520,8 +520,8 @@ ignored table: the trigger would be recreated locally, and every write to its
 table would then fail. Import the target empty with `exclude_data` instead —
 for example Magento's mview changelog tables (`exclude_data /_cl$/`).
 
-An aggregate whose root table is ignored is a configuration error. Relations
-into ignored tables are not followed.
+An aggregate whose root table is ignored is a configuration error, even when
+the aggregate is `optional`. Relations into ignored tables are not followed.
 
 `ignore_table` applies to views too: an ignored view is not created, and a
 local one of that name is left alone.
@@ -576,6 +576,7 @@ aggregate <name> {
     limit <number or $variable>
     exclude <table_or_pattern>, ...
     root_only
+    optional
 }
 ```
 
@@ -589,6 +590,7 @@ Only `root` is required. Clauses must appear in the order shown.
 | `limit` | Maximum root rows to import (literal or `$variable`) |
 | `exclude` | Tables (or `/regex/` patterns) to skip during traversal |
 | `root_only` | Import only the root table's rows, no traversal |
+| `optional` | Skip the aggregate when its root table does not exist on the source |
 
 ### Examples
 
@@ -617,6 +619,29 @@ aggregate flagged_customers {
     root_only
 }
 ```
+
+### Optional Aggregates
+
+An aggregate whose root table does not exist on the source fails the import.
+`optional` makes it skip instead, so one config can serve databases with and
+without the table — for example a module's table that only some shops have:
+
+```jibs
+// The newest 10000 rows when the shop has the table, nothing when it has not
+aggregate vendor_prices {
+    root vendor_price
+    order by value_id desc
+    limit 10000
+    root_only
+    optional
+}
+```
+
+Only a missing root is skipped: a root table that exists but is ignored via
+`ignore_table` is still a configuration error, and so is any SQL error in the
+`where` clause (a subquery naming a missing table, say). The server reports
+each skipped aggregate on stderr. In JSON configs, write `"optional": true` on
+the aggregate.
 
 ### Traversal Behavior
 

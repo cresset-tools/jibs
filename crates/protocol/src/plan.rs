@@ -212,6 +212,10 @@ pub struct ResolvedAggregate {
     pub exclude_patterns: Vec<String>,
     /// If true, only import the root table (no BFS traversal)
     pub root_only: bool,
+    /// If true, the aggregate is skipped when its root table does not exist
+    /// on the source (instead of failing the import). A root table that
+    /// exists but is ignored via `ignore_table` is still an error.
+    pub optional: bool,
 }
 
 /// Sort direction

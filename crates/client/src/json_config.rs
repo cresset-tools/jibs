@@ -184,6 +184,8 @@ struct JsonAggregate {
     limit: Option<JsonLimit>,
     #[serde(default)]
     when: Option<String>,
+    #[serde(default)]
+    optional: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -902,6 +904,7 @@ impl JsonResolver {
                 exclude_tables: Vec::new(),
                 exclude_patterns: Vec::new(),
                 root_only: false,
+                optional: agg.optional,
             });
         }
         Ok(())
@@ -1136,6 +1139,28 @@ mod tests {
     fn test_parse_column_ref_invalid() {
         assert!(parse_column_ref("invalid").is_err());
         assert!(parse_column_ref("a.b.c").is_err());
+    }
+
+    #[test]
+    fn aggregate_optional_defaults_to_false() {
+        let dir = std::env::temp_dir().join(format!("jibs-json-optional-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+              "aggregate": [
+                {"name": "orders", "root": "sales_order"},
+                {"name": "prices", "root": "vendor_prices", "optional": true}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let plan = parse_json_config(&path, &HashMap::new(), &[]).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(!plan.aggregates[0].optional);
+        assert!(plan.aggregates[1].optional);
     }
 
     #[test]

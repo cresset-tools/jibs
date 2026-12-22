@@ -38,6 +38,7 @@ fn client_init_wire_format_is_stable() {
         exclude_tables: vec![],
         exclude_patterns: vec![],
         root_only: false,
+        optional: false,
     });
 
     let msg = ClientMessage::Init {
@@ -53,7 +54,7 @@ fn client_init_wire_format_is_stable() {
 
     assert_eq!(
         hex(&buffer),
-        "54000000010001066f726465727307757365725f6964057573657273026964010b757365725f6f7264657273066f7264657273010b757365725f6964203d2031000001c80000000000000000000000000000000001040000",
+        "55000000010001066f726465727307757365725f6964057573657273026964010b757365725f6f7264657273066f7264657273010b757365725f6964203d2031000001c8000000000000000000000000000000000001040000",
         "ClientMessage::Init wire format changed — bump PROTOCOL_VERSION and update this snapshot"
     );
 }
